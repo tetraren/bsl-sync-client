@@ -1,0 +1,25 @@
+param([string] $GoExecutable = 'go')
+
+$ErrorActionPreference = 'Stop'
+Push-Location -LiteralPath $PSScriptRoot
+$bslManifest = Join-Path $PSScriptRoot 'cmd\bslsync\manifest.syso'
+$bslBuildEnv = @($env:GOOS, $env:GOARCH, $env:CGO_ENABLED)
+$bslResourceOwned = $false
+try {
+    if (Test-Path -LiteralPath $bslManifest) {
+        throw "Remove the previous manifest.syso before building."
+    }
+    $env:GOOS = 'windows'
+    $env:GOARCH = 'amd64'
+    $env:CGO_ENABLED = '0'
+    $bslResourceOwned = $true
+    & $GoExecutable run github.com/akavel/rsrc@v0.10.2 -arch amd64 -manifest .\cmd\bslsync\app.manifest -ico .\cmd\bslsync\app.ico -o $bslManifest
+    if ($LASTEXITCODE -ne 0) { throw 'Could not embed the Windows manifest and icon.' }
+    New-Item -ItemType Directory -Force -Path .\dist | Out-Null
+    & $GoExecutable build -mod=readonly -trimpath -ldflags '-H=windowsgui -s -w' -o .\dist\BSLSyncClient.exe .\cmd\bslsync
+    if ($LASTEXITCODE -ne 0) { throw 'BSL Sync Client build failed.' }
+} finally {
+    $env:GOOS, $env:GOARCH, $env:CGO_ENABLED = $bslBuildEnv
+    if ($bslResourceOwned -and (Test-Path -LiteralPath $bslManifest)) { Remove-Item -LiteralPath $bslManifest }
+    Pop-Location
+}

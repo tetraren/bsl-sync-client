@@ -1,0 +1,172 @@
+package syncclient
+
+import (
+	"errors"
+	"io/fs"
+	"net/url"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+)
+
+const (
+	Scope = "sync:write"
+
+	DefaultCheckSeconds = 10
+	MaxCheckSeconds     = 3600
+
+	maxChanges   = 128
+	maxPlanBytes = 128 << 20
+)
+
+var projectName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+var fileDigest = regexp.MustCompile(`^[a-f0-9]{64}$`)
+var ownerID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+var deviceName = regexp.MustCompile(`^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])$`)
+
+type Config struct {
+	Hub string `json:"hub"`
+	// The public OAuth parameters are cached to restore a session across restarts.
+	Issuer       string    `json:"issuer,omitempty"`
+	ClientID     string    `json:"clientId,omitempty"`
+	Projects     []Project `json:"projects"`
+	CheckSeconds int       `json:"checkSeconds,omitempty"`
+	Paused       bool      `json:"paused,omitempty"`
+}
+
+func (c Config) CheckInterval() time.Duration {
+	if c.CheckSeconds < 1 || c.CheckSeconds > MaxCheckSeconds {
+		return DefaultCheckSeconds * time.Second
+	}
+	return time.Duration(c.CheckSeconds) * time.Second
+}
+
+type Project struct {
+	Name     string   `json:"name"`
+	Folder   string   `json:"folder"`
+	FolderID string   `json:"folderId,omitempty"`
+	Removal  *Removal `json:"removal,omitempty"`
+}
+
+type Removal struct {
+	Hub     string `json:"hub"`
+	Version string `json:"version"`
+	Owner   string `json:"owner,omitempty"`
+}
+
+func ValidateProject(p Project) error {
+	if !projectName.MatchString(p.Name) {
+		return errors.New("имя проекта должно содержать до 63 строчных латинских букв, цифр, дефисов или подчёркиваний и начинаться с буквы или цифры")
+	}
+	if !filepath.IsAbs(p.Folder) || filepath.Dir(filepath.Clean(p.Folder)) == filepath.Clean(p.Folder) {
+		return errors.New("выберите отдельную папку исходников")
+	}
+	return nil
+}
+
+func httpsURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" ||
+		u.ForceQuery || u.Fragment != "" || u.RawPath != "" || strings.HasSuffix(u.Path, "/") ||
+		(u.Path != "" && path.Clean(u.Path) != u.Path) {
+		return nil, errors.New("укажите HTTPS-адрес без параметров и завершающего слеша")
+	}
+	return u, nil
+}
+
+func ValidateConnection(c Config) error {
+	hub, err := httpsURL(c.Hub)
+	if err != nil || !strings.HasSuffix(hub.Path, "/sync") {
+		return errors.New("адрес BSL Hub должен начинаться с https:// и оканчиваться на /sync")
+	}
+	return nil
+}
+
+type fileState struct {
+	Size  int64  `json:"size"`
+	Mtime int64  `json:"mtime"`
+	Hash  string `json:"hash"`
+}
+
+type fileChange struct {
+	Path           string `json:"path"`
+	Action         string `json:"action"`
+	Size           int64  `json:"size,omitempty"`
+	SHA256         string `json:"sha256,omitempty"`
+	PreviousSHA256 string `json:"previousSha256,omitempty"`
+}
+
+type batchChange struct {
+	fileChange
+	Mtime int64 `json:"mtime"`
+}
+
+type status struct {
+	Project         string     `json:"project"`
+	Owner           string     `json:"owner"`
+	Version         string     `json:"version"`
+	Revision        int64      `json:"revision"`
+	LastPlanID      string     `json:"lastPlanId"`
+	SyncState       string     `json:"syncState"`
+	IndexState      string     `json:"indexState"`
+	IndexedRevision int64      `json:"indexedRevision"`
+	IndexedAt       *time.Time `json:"indexedAt"`
+}
+
+type plan struct {
+	ID     string   `json:"planId"`
+	Upload []string `json:"upload"`
+}
+
+func fileLimit(name string) int64 {
+	base := strings.ToLower(path.Base(name))
+	extension := path.Ext(base)
+	if strings.HasSuffix(strings.TrimSuffix(base, extension), ".dt") {
+		return 0
+	}
+	switch extension {
+	case ".bsl":
+		return 2 << 20
+	case ".xml":
+		switch base {
+		case "secrets.xml", "credentials.xml", "passwords.xml":
+			return 0
+		}
+		return 16 << 20
+	default:
+		return 0
+	}
+}
+
+func skipDirectory(name string) bool {
+	if strings.HasPrefix(name, ".") {
+		return true
+	}
+	switch strings.ToLower(name) {
+	case "bin", "obj", "node_modules", "bsl-sync-data":
+		return true
+	}
+	return false
+}
+
+func validFilePath(name string) bool {
+	if len(name) > 800 || !fs.ValidPath(name) || fileLimit(name) == 0 ||
+		strings.ContainsAny(name, `\:<>"|?*`) || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return false
+	}
+	parts := strings.Split(name, "/")
+	if len(parts) > 40 {
+		return false
+	}
+	for _, part := range parts {
+		stem, _, _ := strings.Cut(part, ".")
+		if len(part) > 240 || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".") ||
+			strings.HasSuffix(part, " ") || deviceName.MatchString(strings.ToUpper(strings.TrimSpace(stem))) {
+			return false
+		}
+	}
+	return true
+}

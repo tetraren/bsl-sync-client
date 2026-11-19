@@ -1,0 +1,18 @@
+# Сборка и сгенерированные ресурсы Windows
+/dist/
+/cmd/bslsync/manifest.syso
+*.exe
+*.test
+
+# Настройки, состояние синхронизации и сессии
+bsl-sync-data/
+settings.json
+sync.db
+sync.db-*
+session-*.dpapi
+client.lock
+*.log
+
+# Временные каталоги разработки
+/.work/
+/.tmp/
