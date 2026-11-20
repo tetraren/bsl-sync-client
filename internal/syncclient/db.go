@@ -7,39 +7,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"net/url"
-	"path/filepath"
 
-	_ "modernc.org/sqlite"
+	"bsl-sync-client/projectindex"
 )
 
 type Database struct{ db *sql.DB }
 
 func OpenDatabase(name string) (*Database, error) {
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(name)}
-	if filepath.VolumeName(name) != "" && len(u.Path) > 1 && u.Path[1] == ':' {
-		u.Path = "/" + u.Path
-	}
-	query := url.Values{"_pragma": {"busy_timeout(5000)", "journal_mode(WAL)", "synchronous(FULL)"}}
-	u.RawQuery = query.Encode()
-	store, err := sql.Open("sqlite", u.String())
+	store, err := projectindex.Open(name)
 	if err != nil {
-		return nil, err
-	}
-	store.SetMaxOpenConns(1)
-	if _, err := store.Exec(`
-CREATE TABLE IF NOT EXISTS binding (
-	id TEXT PRIMARY KEY, owner TEXT NOT NULL, root_id TEXT NOT NULL,
-	revision INTEGER NOT NULL, pending_id TEXT NOT NULL DEFAULT '', pending TEXT NOT NULL DEFAULT '[]'
-);
-CREATE TABLE IF NOT EXISTS acknowledged (
-	binding TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL,
-	mtime INTEGER NOT NULL, hash TEXT NOT NULL, PRIMARY KEY(binding, path)
-);
-CREATE TABLE IF NOT EXISTS sync_status (
-	binding TEXT PRIMARY KEY, body TEXT NOT NULL
-);`); err != nil {
-		store.Close()
 		return nil, err
 	}
 	return &Database{store}, nil

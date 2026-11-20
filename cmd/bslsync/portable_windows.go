@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -13,6 +12,7 @@ import (
 	"unsafe"
 
 	"bsl-sync-client/internal/syncclient"
+	"bsl-sync-client/projectindex"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
@@ -177,17 +177,7 @@ func crypt(raw []byte, protect bool) ([]byte, error) {
 }
 
 func folderIdentity(root *os.Root) (string, error) {
-	dir, err := root.Open(".")
-	if err != nil {
-		return "", err
-	}
-	defer dir.Close()
-	var info windows.ByHandleFileInformation
-	err = windows.GetFileInformationByHandle(windows.Handle(dir.Fd()), &info)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("%08x:%08x%08x", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow), nil
+	return projectindex.FolderID(root)
 }
 
 func openBrowser(address string) error {

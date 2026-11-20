@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"bsl-sync-client/projectindex"
 	"github.com/fsnotify/fsnotify"
 )
 
@@ -192,6 +193,11 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 
 func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, watcher *fsnotify.Watcher,
 	touches map[string]bool, forceFull bool, approval string, emit func(string, ...any)) (Progress, bool, bool, error) {
+	release, guardErr := projectindex.Guard(ctx, e.db.db, false)
+	if guardErr != nil {
+		return progressFrom(cache.remote), false, false, guardErr
+	}
+	defer release()
 	id := bindingID(e.config, project)
 	state, err := e.db.read(ctx, id)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -223,7 +229,15 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 	full := forceFull || cache.files == nil || needsFullScan(root.FS(), touches, cache.dirs, cache.files)
 	attached := false
 	if full {
-		files, dirs, scanErr := scanFolder(ctx, root)
+		known, err := projectindex.Snapshot(ctx, e.db.db, rootID, selectedFile)
+		if err != nil {
+			return progress, false, false, err
+		}
+		// A queued filesystem event takes precedence over an existing observation.
+		for name := range touches {
+			delete(known, name)
+		}
+		files, dirs, scanErr := scanFolderUsing(ctx, root, known)
 		if ctx.Err() != nil {
 			return progress, false, false, ctx.Err()
 		}
@@ -350,6 +364,11 @@ func needsIndexStatus(remote status) bool {
 }
 
 func (e *Engine) pollIndex(ctx context.Context, project Project, cache *scanState, progress Progress) (Progress, error) {
+	release, err := projectindex.Guard(ctx, e.db.db, false)
+	if err != nil {
+		return progress, err
+	}
+	defer release()
 	remote, err := e.hub.projectStatus(ctx, project.Name, false)
 	if err != nil {
 		return progress, err

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"bsl-sync-client/projectindex"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -80,6 +81,10 @@ func selectedFile(name string) bool {
 }
 
 func scanFolder(ctx context.Context, root *os.Root) (map[string]fileState, map[string]bool, error) {
+	return scanFolderUsing(ctx, root, nil)
+}
+
+func scanFolderUsing(ctx context.Context, root *os.Root, known map[string]projectindex.File) (map[string]fileState, map[string]bool, error) {
 	files := make(map[string]fileState)
 	dirs := map[string]bool{".": true}
 	folded := make(map[string]string)
@@ -114,6 +119,10 @@ func scanFolder(ctx context.Context, root *os.Root) (map[string]fileState, map[s
 			return nil
 		}
 		if !selectedFile(name) {
+			return nil
+		}
+		if cached, ok := known[name]; ok && validFilePath(name) && fileDigest.MatchString(cached.SHA256) && cached.Size <= fileLimit(name) && cached.Matches(root, name) {
+			files[name] = fileState{Size: cached.Size, Mtime: cached.MtimeNS, Hash: cached.SHA256}
 			return nil
 		}
 		file, err := readStable(ctx, root, name, io.Discard)

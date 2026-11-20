@@ -47,6 +47,7 @@ type application struct {
 	stopWorkers context.CancelFunc
 	workersDone <-chan struct{}
 	removing    string
+	reindexing  string
 	progress    map[string]syncclient.Progress
 	listRows    []string
 	listNames   []string
@@ -62,6 +63,7 @@ type application struct {
 	journal                         *walk.TextEdit
 	events                          []string
 	moveButton, removeButton, check *walk.PushButton
+	indexButton                     *walk.PushButton
 }
 
 func main() {
@@ -155,7 +157,7 @@ func (a *application) createWindow(icon *walk.Icon) error {
 		Size: d.Size{Width: 820, Height: 565}, Layout: d.VBox{Margins: d.Margins{Left: 14, Top: 12, Right: 14, Bottom: 12}},
 		Children: []d.Widget{
 			d.Composite{Layout: d.HBox{MarginsZero: true}, Children: []d.Widget{
-				d.Label{Text: "Адрес BSL Hub"},
+				d.Label{Text: "Адрес BSL Hub (OAuth)"},
 				d.LineEdit{AssignTo: &a.hub, Text: a.config.Hub, OnEditingFinished: func() { a.saveConnection(false) }},
 				d.PushButton{AssignTo: &a.sign, Text: "Войти", OnClicked: a.toggleSignIn},
 				d.PushButton{Text: "Настройки", OnClicked: a.openSettings},
@@ -173,6 +175,7 @@ func (a *application) createWindow(icon *walk.Icon) error {
 						d.PushButton{AssignTo: &a.removeButton, Text: "Убрать", OnClicked: a.remove},
 						d.PushButton{AssignTo: &a.check, Text: "Проверить сейчас", OnClicked: a.requestCheck},
 						d.PushButton{AssignTo: &a.pause, Text: "Пауза", OnClicked: a.togglePause},
+						d.PushButton{AssignTo: &a.indexButton, Text: "Пересчитать локальный индекс", OnClicked: a.reindexSelected},
 						d.HSpacer{},
 					}},
 				}},
@@ -311,7 +314,7 @@ func (a *application) saveConnection(showInvalid bool) bool {
 }
 
 func (a *application) updateSession(message string) {
-	button := "Войти в Casdoor"
+	button := "Войти"
 	if a.signed {
 		button = "Выйти"
 	}
@@ -375,7 +378,7 @@ func (a *application) toggleSignIn() {
 						return err
 					}
 					a.window.Synchronize(func() {
-						_ = a.session.SetText("Подтвердите вход в браузере")
+						_ = a.session.SetText("Подтвердите вход через OAuth в браузере")
 					})
 					return nil
 				})
@@ -388,9 +391,9 @@ func (a *application) toggleSignIn() {
 		}
 		canceled := errors.Is(ctx.Err(), context.Canceled)
 		if err != nil && !canceled {
-			operation := "Не удалось завершить сеанс Casdoor"
+			operation := "Не удалось завершить сеанс"
 			if login {
-				operation = "Не удалось войти в Casdoor"
+				operation = "Не удалось войти через OAuth"
 			}
 			a.errors.Error(operation, "error", syncclient.ErrorForLog(err))
 		}
@@ -468,7 +471,7 @@ func (a *application) restartWorkers() {
 							a.progress[job.project.Name] = progress
 							if progress.LoginRequired && a.signed && !a.busy {
 								a.signed = false
-								a.updateSession("Войдите в Casdoor снова")
+								a.updateSession("Повторите вход через OAuth")
 								a.restartWorkers()
 								return
 							}
@@ -509,7 +512,7 @@ func (a *application) refreshList() {
 	rows := make([]string, 0, len(a.config.Projects))
 	names := make([]string, 0, len(a.config.Projects))
 	for _, project := range a.config.Projects {
-		message := "Ожидает входа в Casdoor"
+		message := "Ожидает входа через OAuth"
 		switch {
 		case project.Name == a.removing:
 			message = "Удаление с BSL Hub…"
@@ -555,6 +558,7 @@ func (a *application) loadProgress() {
 func (a *application) showSelection() {
 	index, job := a.selected()
 	canMove := index >= 0 && a.removing == "" && a.config.Projects[index].Removal == nil
+	a.indexButton.SetEnabled(canMove && a.reindexing == "")
 	a.moveButton.SetEnabled(canMove)
 	a.removeButton.SetEnabled(index >= 0 && a.signed && !a.busy && a.removing == "")
 	a.check.SetEnabled(job != nil)

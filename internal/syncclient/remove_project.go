@@ -1,6 +1,7 @@
 package syncclient
 
 import (
+	"bsl-sync-client/projectindex"
 	"context"
 	"database/sql"
 	"errors"
@@ -15,6 +16,11 @@ var ErrRemovalConflict = errors.New("состояние репозитория �
 // PrepareRemoval records the remote version selected by the user. A retry
 // uses that same version even if the name has been reused on the Hub.
 func PrepareRemoval(ctx context.Context, config Config, auth *OAuth, db *Database, project Project) (Removal, error) {
+	release, guardErr := projectindex.Guard(ctx, db.db, false)
+	if guardErr != nil {
+		return Removal{}, guardErr
+	}
+	defer release()
 	if err := ValidateProject(project); err != nil {
 		return Removal{}, err
 	}
@@ -68,6 +74,11 @@ func validateRemoval(config Config, removal Removal) error {
 }
 
 func RemoveProject(ctx context.Context, config Config, auth *OAuth, db *Database, project Project) error {
+	release, guardErr := projectindex.Guard(ctx, db.db, false)
+	if guardErr != nil {
+		return guardErr
+	}
+	defer release()
 	if err := ValidateProject(project); err != nil {
 		return err
 	}

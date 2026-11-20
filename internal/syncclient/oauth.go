@@ -21,7 +21,7 @@ import (
 	"unicode"
 )
 
-var ErrLoginRequired = errors.New("войдите в Casdoor")
+var ErrLoginRequired = errors.New("войдите через OAuth")
 
 // Vault encrypts token data with the Windows user account.
 type Vault interface {
@@ -64,11 +64,11 @@ func validateOAuthConnection(config Config) error {
 		return err
 	}
 	if _, err := httpsURL(config.Issuer); err != nil {
-		return errors.New("BSL Hub указал некорректный адрес Casdoor")
+		return errors.New("BSL Hub указал некорректный адрес провайдера OAuth")
 	}
 	if config.ClientID == "" || len(config.ClientID) > 128 ||
 		strings.ContainsAny(config.ClientID, " :/\r\n\t") || strings.IndexFunc(config.ClientID, unicode.IsControl) >= 0 {
-		return errors.New("BSL Hub указал некорректный идентификатор приложения Casdoor")
+		return errors.New("BSL Hub указал некорректный идентификатор приложения OAuth")
 	}
 	return nil
 }
@@ -144,20 +144,20 @@ func (o *OAuth) metadataLocked(ctx context.Context) (discovery, error) {
 	}
 	resp, err := o.http.Do(req)
 	if err != nil {
-		return discovery{}, errors.New("Casdoor недоступен")
+		return discovery{}, errors.New("Провайдер OAuth недоступен")
 	}
 	defer resp.Body.Close()
 	var result discovery
 	if resp.StatusCode != http.StatusOK ||
 		json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&result) != nil ||
 		result.Issuer != o.config.Issuer || !slices.Contains(result.Challenges, "S256") {
-		return discovery{}, errors.New("Casdoor не подтвердил issuer и PKCE S256")
+		return discovery{}, errors.New("Провайдер OAuth не подтвердил issuer и PKCE S256")
 	}
 	issuer, _ := httpsURL(o.config.Issuer)
 	for _, endpoint := range []string{result.Authorize, result.Token} {
 		target, err := httpsURL(endpoint)
 		if err != nil || !strings.EqualFold(target.Host, issuer.Host) {
-			return discovery{}, errors.New("некорректный адрес входа Casdoor")
+			return discovery{}, errors.New("некорректный адрес входа через OAuth")
 		}
 	}
 	o.metadata = result
@@ -230,10 +230,10 @@ func (o *OAuth) SignIn(ctx context.Context, openBrowser func(string) error) erro
 	}
 	select {
 	case <-ctx.Done():
-		return fmt.Errorf("вход в Casdoor прерван: %w", ctx.Err())
+		return fmt.Errorf("Вход через OAuth прерван: %w", ctx.Err())
 	case result := <-results:
 		if result.denied != "" {
-			return errors.New("Casdoor отменил вход")
+			return errors.New("Вход через OAuth отменён")
 		}
 		o.mu.Lock()
 		defer o.mu.Unlock()
@@ -253,7 +253,7 @@ func (o *OAuth) exchange(ctx context.Context, endpoint string, form url.Values) 
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := o.http.Do(req)
 	if err != nil {
-		return errors.New("не удалось связаться с Casdoor")
+		return errors.New("не удалось связаться с провайдером OAuth")
 	}
 	defer resp.Body.Close()
 	var reply struct {
@@ -265,7 +265,7 @@ func (o *OAuth) exchange(ctx context.Context, endpoint string, form url.Values) 
 		Error   string `json:"error"`
 	}
 	if json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&reply) != nil {
-		return errors.New("Casdoor вернул некорректный ответ")
+		return errors.New("Провайдер OAuth вернул некорректный ответ")
 	}
 	switch reply.Error {
 	case "invalid_grant", "invalid_client", "unauthorized_client", "access_denied":
@@ -273,16 +273,16 @@ func (o *OAuth) exchange(ctx context.Context, endpoint string, form url.Values) 
 	}
 	if resp.StatusCode != http.StatusOK || reply.Error != "" || !strings.EqualFold(reply.Type, "bearer") ||
 		reply.Access == "" || reply.TTL <= 0 || reply.TTL > 365*24*3600 {
-		return errors.New("Casdoor не выдал токен синхронизации")
+		return errors.New("Провайдер OAuth не выдал токен синхронизации")
 	}
 	if reply.Scope != "" && !slices.Contains(strings.Fields(reply.Scope), Scope) {
-		return errors.New("Casdoor не выдал право sync:write")
+		return errors.New("Провайдер OAuth не выдал право sync:write")
 	}
 	if reply.Refresh == "" && form.Get("grant_type") == "refresh_token" {
 		reply.Refresh = o.token.Refresh
 	}
 	if reply.Refresh == "" {
-		return errors.New("Casdoor не выдал токен обновления")
+		return errors.New("Провайдер OAuth не выдал токен обновления")
 	}
 	token := oauthToken{reply.Access, reply.Refresh, time.Now().Add(time.Duration(reply.TTL) * time.Second)}
 	raw, err := json.Marshal(token)

@@ -9,8 +9,44 @@ import (
 	"time"
 
 	"bsl-sync-client/internal/syncclient"
+	"bsl-sync-client/projectindex"
 	"github.com/lxn/walk"
 )
+
+func (a *application) reindexSelected() {
+	index, _ := a.selected()
+	if index < 0 || a.reindexing != "" || a.removing != "" || a.config.Projects[index].Removal != nil {
+		return
+	}
+	project := a.config.Projects[index]
+	dbPath := filepath.Join(a.dir, "sync.db")
+	a.reindexing = project.Name
+	a.showSelection()
+	a.recordEvent(time.Now(), "Пересчёт локального индекса ["+project.Name+"]")
+	a.operations.Go(func() {
+		db, err := projectindex.Open(dbPath)
+		var stats projectindex.Stats
+		if err == nil {
+			stats, err = projectindex.Reindex(a.ctx, db, project.Folder, dbPath)
+			db.Close()
+		}
+		if a.ctx.Err() != nil {
+			return
+		}
+		a.window.Synchronize(func() {
+			a.reindexing = ""
+			a.showSelection()
+			if err != nil {
+				a.showError(err)
+				return
+			}
+			a.recordEvent(time.Now(), fmt.Sprintf("Индекс [%s] пересчитан. Файлов: %d, обновлено: %d, пропало: %d", project.Name, stats.Files, stats.Updated, stats.Removed))
+			if job := a.tasks[project.Name]; job != nil && job.project.Folder == project.Folder {
+				sendCheck(job, syncclient.Check{})
+			}
+		})
+	})
+}
 
 func (a *application) folderUsed(folder, except string) bool {
 	return slices.ContainsFunc(a.config.Projects, func(project syncclient.Project) bool {
@@ -166,7 +202,7 @@ func (a *application) finishRemoval(project syncclient.Project, err error) {
 	a.removing = ""
 	if errors.Is(err, syncclient.ErrLoginRequired) {
 		a.signed = false
-		a.updateSession("Войдите в Casdoor снова")
+		a.updateSession("Повторите вход через OAuth")
 	} else {
 		a.updateConnectionControls()
 	}
