@@ -96,10 +96,11 @@ func discoverConnection(ctx context.Context, client *http.Client, config Config)
 		return config, fmt.Errorf("BSL Hub не вернул настройки входа: %w", responseError(resp, ""))
 	}
 	var metadata struct {
-		Resource string   `json:"resource"`
-		Issuers  []string `json:"authorization_servers"`
-		Scopes   []string `json:"scopes_supported"`
-		ClientID string   `json:"client_id"`
+		Resource   string   `json:"resource"`
+		Issuers    []string `json:"authorization_servers"`
+		Scopes     []string `json:"scopes_supported"`
+		ClientID   string   `json:"client_id"`
+		HubVersion string   `json:"hub_version"`
 	}
 	decoder := json.NewDecoder(io.LimitReader(resp.Body, 16<<10))
 	if decoder.Decode(&metadata) != nil || metadata.Resource != config.Hub ||
@@ -107,6 +108,7 @@ func discoverConnection(ctx context.Context, client *http.Client, config Config)
 		return config, errors.New("BSL Hub вернул некорректные настройки входа")
 	}
 	config.Issuer, config.ClientID = metadata.Issuers[0], metadata.ClientID
+	config.HubVersion = strings.TrimSpace(metadata.HubVersion)
 	return config, validateOAuthConnection(config)
 }
 

@@ -211,6 +211,11 @@ func (a api) upload(ctx context.Context, name, planID, path string, data []byte)
 	return a.request(ctx, http.MethodPut, "files?"+query.Encode(), "zstd", data, nil)
 }
 
+func (a api) uploadBatch(ctx context.Context, name, planID string, data []byte) error {
+	query := url.Values{"project": {name}, "planId": {planID}}
+	return a.request(ctx, http.MethodPut, "batch?"+query.Encode(), "zstd", data, nil)
+}
+
 func (a api) commit(ctx context.Context, name, planID string, more bool) (status, error) {
 	var value status
 	endpoint := "commit"

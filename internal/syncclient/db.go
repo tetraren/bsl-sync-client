@@ -46,6 +46,15 @@ func OpenDatabase(name string) (*Database, error) {
 	if err != nil {
 		return nil, err
 	}
+	// This is an optional cache owned by Sync Client. It is separate from the
+	// complete tree generations used by BSL Unpack.
+	if _, err := store.Exec(`CREATE TABLE IF NOT EXISTS sync_local_cache(
+binding TEXT NOT NULL, root_id TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL,
+mtime INTEGER NOT NULL, hash TEXT NOT NULL, stamp TEXT NOT NULL,
+PRIMARY KEY(binding, path)) WITHOUT ROWID`); err != nil {
+		store.Close()
+		return nil, err
+	}
 	return &Database{db: store}, nil
 }
 
@@ -147,6 +156,7 @@ func (d *Database) forget(ctx context.Context, id string) error {
 	defer tx.Rollback()
 	for _, stmt := range []string{
 		`DELETE FROM acknowledged WHERE binding = ?`,
+		`DELETE FROM sync_local_cache WHERE binding = ?`,
 		`DELETE FROM sync_status WHERE binding = ?`,
 		`DELETE FROM binding WHERE id = ?`,
 	} {
@@ -175,6 +185,16 @@ func (d *Database) prepare(ctx context.Context, id, plan string, revision int64,
 	result, err := d.db.ExecContext(ctx, `UPDATE binding SET pending_id = ?, pending = ? WHERE id = ? AND revision = ?`,
 		plan, string(raw), id, revision)
 	return requireRow(result, err)
+}
+
+func (d *Database) discardPending(ctx context.Context, id string, state *repositoryState) error {
+	result, err := d.db.ExecContext(ctx, `UPDATE binding SET pending_id='', pending='[]'
+WHERE id=? AND revision=? AND pending_id=?`, id, state.revision, state.pendingID)
+	if err := requireRow(result, err); err != nil {
+		return err
+	}
+	state.pendingID, state.pending = "", nil
+	return nil
 }
 
 func (d *Database) acknowledge(ctx context.Context, id string, state *repositoryState, next status) error {
@@ -210,7 +230,7 @@ ON CONFLICT(binding, path) DO UPDATE SET size=excluded.size, mtime=excluded.mtim
 		if change.Action == "delete" {
 			delete(state.files, change.Path)
 		} else {
-			state.files[change.Path] = fileState{change.Size, change.Mtime, change.SHA256}
+			state.files[change.Path] = fileState{Size: change.Size, Mtime: change.Mtime, Hash: change.SHA256}
 		}
 	}
 	state.revision = next.Revision

@@ -30,7 +30,8 @@ var ownerID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 var deviceName = regexp.MustCompile(`^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])$`)
 
 type Config struct {
-	Hub string `json:"hub"`
+	Hub        string `json:"hub"`
+	HubVersion string `json:"-"`
 	// The public OAuth parameters are cached to restore a session across restarts.
 	Issuer             string          `json:"issuer,omitempty"`
 	ClientID           string          `json:"clientId,omitempty"`
@@ -102,6 +103,7 @@ type fileState struct {
 	Size  int64  `json:"size"`
 	Mtime int64  `json:"mtime"`
 	Hash  string `json:"hash"`
+	Stamp string `json:"-"`
 }
 
 type fileChange struct {
@@ -114,7 +116,8 @@ type fileChange struct {
 
 type batchChange struct {
 	fileChange
-	Mtime int64 `json:"mtime"`
+	Mtime int64  `json:"mtime"`
+	Stamp string `json:"-"`
 }
 
 type status struct {
@@ -130,8 +133,10 @@ type status struct {
 }
 
 type plan struct {
-	ID     string   `json:"planId"`
-	Upload []string `json:"upload"`
+	ID                string   `json:"planId"`
+	Upload            []string `json:"upload"`
+	BatchUpload       bool     `json:"batchUpload,omitempty"`
+	BatchMaxFileBytes int64    `json:"batchMaxFileBytes,omitempty"`
 }
 
 func fileLimit(name string) int64 {

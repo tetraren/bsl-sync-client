@@ -39,6 +39,7 @@ type application struct {
 	errors     *slog.Logger
 	oauth      *syncclient.OAuth
 	signed     bool
+	hubVersion string
 	busy       bool
 	cancelAuth context.CancelFunc
 	operations sync.WaitGroup
@@ -278,7 +279,7 @@ func (a *application) displayError(err error) {
 }
 
 func (a *application) restoreSession() {
-	a.oauth, a.signed = nil, false
+	a.oauth, a.signed, a.hubVersion = nil, false, ""
 	if a.config.Issuer == "" || a.config.ClientID == "" {
 		a.updateSession("")
 		return
@@ -294,6 +295,22 @@ func (a *application) restoreSession() {
 	}
 	a.oauth, a.signed = auth, auth.SignedIn()
 	a.updateSession("")
+	if !a.signed {
+		return
+	}
+	connection := a.config
+	a.operations.Go(func() {
+		discovered, err := syncclient.DiscoverConnection(a.ctx, connection)
+		if err != nil || discovered.HubVersion == "" || a.ctx.Err() != nil {
+			return
+		}
+		a.window.Synchronize(func() {
+			if a.signed && a.oauth == auth {
+				a.hubVersion = discovered.HubVersion
+				a.updateSession("")
+			}
+		})
+	})
 }
 
 func (a *application) saveConnection(showInvalid bool) bool {
@@ -324,6 +341,13 @@ func (a *application) saveConnection(showInvalid bool) bool {
 	return true
 }
 
+func (a *application) signedInMessage() string {
+	if a.hubVersion != "" {
+		return "Вход выполнен, версия BSL Hub " + a.hubVersion
+	}
+	return "Вход выполнен"
+}
+
 func (a *application) updateSession(message string) {
 	button := "Войти"
 	a.sign.SetToolTipText("Открыть вход в BSL Hub в браузере. Можно использовать сохранённый сеанс.")
@@ -334,7 +358,7 @@ func (a *application) updateSession(message string) {
 	if message == "" {
 		message = "Вход не выполнен"
 		if a.signed {
-			message = "Вход выполнен"
+			message = a.signedInMessage()
 		}
 	}
 	_ = a.sign.SetText(button)
@@ -424,12 +448,12 @@ func (a *application) toggleSignIn() {
 				}
 			}
 			if a.signed {
-				a.oauth = auth
+				a.oauth, a.hubVersion = auth, connection.HubVersion
 				a.config.Issuer, a.config.ClientID = connection.Issuer, connection.ClientID
 				a.loadProgress()
 				if err := saveConfig(a.dir, a.config); err != nil {
 					a.errors.Error("Не удалось сохранить параметры входа", "error", err)
-					message = "Вход выполнен. Не удалось сохранить настройки"
+					message = a.signedInMessage() + ". Не удалось сохранить настройки"
 				}
 			}
 			a.updateSession(message)

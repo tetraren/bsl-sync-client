@@ -25,12 +25,49 @@ type recursiveScanWatch struct {
 	pending             bool
 	done                chan struct{}
 	ctx                 context.Context
-	cancel              context.CancelCauseFunc
-	root                *os.Root
-	exclude             func(string) bool
+	visit               func(string, uint32) error
+	failed              func(error)
+	overflow            func(error) bool
 }
 
 func newScanWatch(ctx context.Context, cancel context.CancelCauseFunc, root *os.Root, folder, rootID string, exclude func(string) bool) (*scanWatch, error) {
+	w, err := openRecursiveWatch(ctx, folder, rootID, func(name string, action uint32) error {
+		return changedDuringScan(root, name, action == windows.FILE_ACTION_MODIFIED, exclude)
+	}, func(err error) { cancel(err) }, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &scanWatch{drain: w.check, close: w.close}, nil
+}
+
+// WatchTree reports project-relative paths from a single Windows subscription.
+// Terminal failures require a new subscription. Buffer overflow is reported
+// separately and rearmed so events during reconciliation remain visible.
+func WatchTree(ctx context.Context, folder string, visit func(string, bool), lost func(error, bool)) (func(), error) {
+	root, err := os.OpenRoot(folder)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	id, err := FolderID(root)
+	if err != nil {
+		return nil, err
+	}
+	w, err := openRecursiveWatch(ctx, folder, id, func(name string, action uint32) error {
+		visit(name, action == windows.FILE_ACTION_MODIFIED)
+		return nil
+	}, func(err error) { lost(err, true) }, func(err error) bool {
+		lost(err, false)
+		return true
+	})
+	if err != nil {
+		return nil, err
+	}
+	return w.close, nil
+}
+
+func openRecursiveWatch(ctx context.Context, folder, rootID string, visit func(string, uint32) error,
+	failed func(error), overflow func(error) bool) (*recursiveScanWatch, error) {
 	native := folder
 	if !strings.HasPrefix(native, `\\?\`) && !strings.HasPrefix(native, `\\.\`) {
 		if tail, unc := strings.CutPrefix(native, `\\`); unc {
@@ -49,7 +86,7 @@ func newScanWatch(ctx context.Context, cancel context.CancelCauseFunc, root *os.
 	if err != nil {
 		return nil, err
 	}
-	w := &recursiveScanWatch{folder: handle, done: make(chan struct{}), ctx: ctx, cancel: cancel, root: root, exclude: exclude}
+	w := &recursiveScanWatch{folder: handle, done: make(chan struct{}), ctx: ctx, visit: visit, failed: failed, overflow: overflow}
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
 		w.closeHandles()
@@ -75,7 +112,7 @@ func newScanWatch(ctx context.Context, cancel context.CancelCauseFunc, root *os.
 		return nil, err
 	}
 	go w.wait()
-	return &scanWatch{drain: w.check, close: w.close}, nil
+	return w, nil
 }
 
 func (w *recursiveScanWatch) arm() error {
@@ -100,7 +137,7 @@ func (w *recursiveScanWatch) wait() {
 	for {
 		result, err := windows.WaitForMultipleObjects(handles, false, windows.INFINITE)
 		if err != nil {
-			w.cancel(fmt.Errorf("потеря наблюдения за проектом: %w", err))
+			w.failed(fmt.Errorf("потеря наблюдения за проектом: %w", err))
 			return
 		}
 		if result == windows.WAIT_OBJECT_0 || w.check() != nil {
@@ -123,21 +160,23 @@ func (w *recursiveScanWatch) check() error {
 		w.pending = false
 		switch {
 		case errors.Is(err, windows.ERROR_NOTIFY_ENUM_DIR) || err == nil && count == 0:
-			w.cancel(fmt.Errorf("%w: переполнен буфер наблюдения", errProjectChanged))
+			err = fmt.Errorf("%w: переполнен буфер наблюдения", errProjectChanged)
+			if w.overflow != nil && w.overflow(err) {
+				err = w.arm()
+			}
 		case err != nil:
-			w.cancel(fmt.Errorf("потеря наблюдения за проектом: %w", err))
+			err = fmt.Errorf("потеря наблюдения за проектом: %w", err)
 		case count > uint32(len(w.buffer)):
-			w.cancel(errors.New("повреждено уведомление Windows"))
+			err = errors.New("повреждено уведомление Windows")
 		default:
-			err := scanNotifications(w.buffer[:count], func(name string, action uint32) error {
-				return changedDuringScan(w.root, name, action == windows.FILE_ACTION_MODIFIED, w.exclude)
-			})
+			err = scanNotifications(w.buffer[:count], w.visit)
 			if err == nil {
 				err = w.arm()
 			}
-			if err != nil {
-				w.cancel(err)
-			}
+		}
+		if err != nil {
+			w.failed(err)
+			return err
 		}
 	}
 	return context.Cause(w.ctx)

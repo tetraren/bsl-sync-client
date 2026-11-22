@@ -3,8 +3,6 @@ package syncclient
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"bsl-sync-client/projectindex"
@@ -20,7 +19,7 @@ import (
 
 var (
 	ErrFolderNotFound = errors.New("Каталог репозитория не найден")
-	errUnstable       = errors.New("файл изменился во время чтения")
+	errUnstable       = projectindex.ErrFileChanged
 )
 
 type folderIDFunc func(root *os.Root) (string, error)
@@ -86,121 +85,99 @@ func scanFolder(ctx context.Context, root *os.Root) (map[string]fileState, map[s
 
 func scanFolderUsing(ctx context.Context, root *os.Root, known map[string]projectindex.File) (map[string]fileState, map[string]bool, error) {
 	files := make(map[string]fileState)
-	dirs := map[string]bool{".": true}
-	folded := make(map[string]string)
-	err := fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if name == "." {
-			return nil
-		}
-		if skipDirectory(path.Base(name)) {
-			if entry.IsDir() {
-				return fs.SkipDir
+	dirs := make(map[string]bool)
+	options := projectindex.ScanTreeOptions{
+		Skip:   func(name string) bool { return skipDirectory(path.Base(name)) },
+		Select: selectedFile,
+		Directory: func(prefix string) error {
+			dir := strings.TrimSuffix(prefix, "/")
+			if dir == "" {
+				dir = "."
 			}
+			dirs[dir] = true
 			return nil
-		}
-		if entry.Type()&fs.ModeSymlink != 0 {
-			return fmt.Errorf("%s: папка содержит ссылку, сверка остановлена", name)
-		}
-		if entry.IsDir() || selectedFile(name) {
-			upper := strings.ToUpper(name)
-			if prev := folded[upper]; prev != "" && prev != name {
-				return fmt.Errorf("%s: совпадение путей без учёта регистра", name)
+		},
+		Read: func(ctx context.Context, dir *os.Root, leaf, name string, info fs.FileInfo, buffer []byte) (projectindex.File, error) {
+			if err := checkFileSize(name, info.Size()); err != nil {
+				return projectindex.File{}, err
 			}
-			folded[upper] = name
-		}
-		if entry.IsDir() {
-			dirs[name] = true
-			return nil
-		}
-		if !selectedFile(name) {
-			return nil
-		}
-		if cached, ok := known[name]; ok && validFilePath(name) && fileDigest.MatchString(cached.SHA256) && cached.Size <= fileLimit(name) && cached.Matches(root, name) {
-			files[name] = fileState{Size: cached.Size, Mtime: cached.MtimeNS, Hash: cached.SHA256}
-			return nil
-		}
-		file, err := readStable(ctx, root, name, io.Discard)
-		if err != nil {
-			return fmt.Errorf("%s: %w", name, err)
-		}
-		files[name] = file
+			if cached, ok := known[name]; ok && fileDigest.MatchString(cached.SHA256) && cached.MatchesInfo(dir, leaf, info) {
+				return cached, nil
+			}
+			return projectindex.ReadObserved(ctx, dir, leaf, info, buffer, nil)
+		},
+	}
+	err := projectindex.ScanTree(ctx, root, min(4, runtime.GOMAXPROCS(0)), options, func(name string, file projectindex.File) error {
+		files[name] = fileState{Size: file.Size, Mtime: file.MtimeNS, Hash: file.SHA256, Stamp: file.Stamp}
 		return nil
 	})
 	return files, dirs, err
 }
 
-type contextReader struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-func (r contextReader) Read(b []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
+func checkFileSize(name string, size int64) error {
+	if !validFilePath(name) {
+		return errors.New("имя файла не поддерживается")
 	}
-	return r.r.Read(b)
+	if limit := fileLimit(name); size > limit {
+		return fmt.Errorf("файл превышает лимит %d байт (%.2f МиБ)", limit, float64(limit)/(1<<20))
+	}
+	return nil
 }
 
 func readStable(ctx context.Context, root *os.Root, name string, destination io.Writer) (fileState, error) {
-	if !validFilePath(name) {
-		return fileState{}, errors.New("имя файла не поддерживается")
-	}
+	return readStableSize(ctx, root, name, -1, destination)
+}
+
+func readStableSize(ctx context.Context, root *os.Root, name string, expectedSize int64, destination io.Writer) (fileState, error) {
 	before, err := root.Lstat(name)
 	if err != nil {
 		return fileState{}, err
 	}
-	if !before.Mode().IsRegular() {
+	if !before.Mode().IsRegular() || projectindex.IsLink(before) {
 		return fileState{}, errors.New("ожидался обычный файл")
 	}
-	if limit := fileLimit(name); before.Size() > limit {
-		return fileState{}, fmt.Errorf("файл превышает лимит %d байт (%.2f МиБ)", limit, float64(limit)/(1<<20))
+	if expectedSize >= 0 && before.Size() != expectedSize {
+		return fileState{}, errUnstable
 	}
-	file, err := root.Open(name)
+	if err := checkFileSize(name, before.Size()); err != nil {
+		return fileState{}, err
+	}
+	if destination == io.Discard {
+		destination = nil
+	}
+	file, err := projectindex.ReadObserved(ctx, root, name, before, make([]byte, 32<<10), destination)
 	if err != nil {
 		return fileState{}, err
 	}
-	defer file.Close()
-	initial, err := file.Stat()
-	if err != nil || !sameVersion(before, initial) {
-		return fileState{}, errUnstable
-	}
-	hash := sha256.New()
-	n, err := io.Copy(io.MultiWriter(hash, destination), io.LimitReader(contextReader{ctx, file}, before.Size()+1))
-	if err != nil {
-		return fileState{}, err
-	}
-	after, err := root.Lstat(name)
-	if err != nil || n != before.Size() || !sameVersion(before, after) {
-		return fileState{}, errUnstable
-	}
-	return fileState{n, after.ModTime().UnixNano(), hex.EncodeToString(hash.Sum(nil))}, nil
-}
-
-func sameVersion(a, b fs.FileInfo) bool {
-	return b.Mode().IsRegular() && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+	return fileState{Size: file.Size, Mtime: file.MtimeNS, Hash: file.SHA256, Stamp: file.Stamp}, nil
 }
 
 func compressFile(ctx context.Context, root *os.Root, change batchChange) ([]byte, error) {
 	var buffer bytes.Buffer
-	encoder, err := zstd.NewWriter(&buffer, zstd.WithEncoderConcurrency(1),
-		zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithWindowSize(1<<20), zstd.WithZeroFrames(true))
+	encoder, err := uploadEncoder(&buffer)
 	if err != nil {
 		return nil, err
 	}
-	actual, readErr := readStable(ctx, root, change.Path, encoder)
-	if err := errors.Join(readErr, encoder.Close()); err != nil {
+	if err := errors.Join(writeUploadFile(ctx, root, change, encoder), encoder.Close()); err != nil {
 		return nil, err
 	}
-	if actual.Size != change.Size || actual.Hash != change.SHA256 {
-		return nil, errUnstable
-	}
 	return buffer.Bytes(), nil
+}
+
+func uploadEncoder(w io.Writer) (*zstd.Encoder, error) {
+	return zstd.NewWriter(w, zstd.WithEncoderConcurrency(1),
+		zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithWindowSize(1<<20), zstd.WithZeroFrames(true))
+}
+
+func writeUploadFile(ctx context.Context, root *os.Root, change batchChange, w io.Writer) error {
+	actual, err := readStableSize(ctx, root, change.Path, change.Size, w)
+	if err != nil {
+		return err
+	}
+	if actual.Size != change.Size || actual.Hash != change.SHA256 {
+		return errUnstable
+	}
+	return nil
 }
 
 func relativeEvent(folder, name string) string {

@@ -2,6 +2,7 @@ package projectindex
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -25,6 +26,24 @@ func (d *scanDirectory) release() {
 }
 
 func scanFiles(ctx context.Context, root *os.Root, watch *scanWatch, exclude func(string) bool, workers int, record func(string, File) error) error {
+	return ScanTree(ctx, root, workers, ScanTreeOptions{
+		Skip: exclude, Directory: watch.addDirectory,
+	}, record)
+}
+
+// ScanTreeOptions customizes the shared handle-relative traversal. Read runs in
+// the bounded pool and receives the open parent and the metadata from ReadDir.
+type ScanTreeOptions struct {
+	Skip      func(string) bool
+	Directory func(string) error
+	Select    func(string) bool
+	Read      func(context.Context, *os.Root, string, string, fs.FileInfo, []byte) (File, error)
+}
+
+func ScanTree(ctx context.Context, root *os.Root, workers int, options ScanTreeOptions, record func(string, File) error) error {
+	if workers < 1 {
+		return errors.New("требуется хотя бы один обработчик индекса")
+	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	type job struct {
@@ -49,8 +68,10 @@ func scanFiles(ctx context.Context, root *os.Root, watch *scanWatch, exclude fun
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := watch.addDirectory(prefix); err != nil {
-				return err
+			if options.Directory != nil {
+				if err := options.Directory(prefix); err != nil {
+					return err
+				}
 			}
 			entries, err := readScanDirectory(dir.root, listed)
 			if err != nil {
@@ -61,14 +82,9 @@ func scanFiles(ctx context.Context, root *os.Root, watch *scanWatch, exclude fun
 					return err
 				}
 				name := prefix + entry.Name()
-				if exclude(name) {
+				if options.Skip != nil && options.Skip(name) {
 					continue
 				}
-				key := strings.ToUpper(name)
-				if other, ok := folded[key]; ok {
-					return fmt.Errorf("совпадение имён %s и %s", name, other)
-				}
-				folded[key] = name
 				info, err := entry.Info()
 				if err != nil {
 					return err
@@ -76,6 +92,14 @@ func scanFiles(ctx context.Context, root *os.Root, watch *scanWatch, exclude fun
 				if isLink(info) {
 					return fmt.Errorf("ссылка в проекте: %s", name)
 				}
+				if !info.IsDir() && options.Select != nil && !options.Select(name) {
+					continue
+				}
+				key := strings.ToUpper(name)
+				if other, ok := folded[key]; ok {
+					return fmt.Errorf("совпадение имён %s и %s", name, other)
+				}
+				folded[key] = name
 				if info.IsDir() {
 					subroot, err := dir.root.OpenRoot(entry.Name())
 					if err != nil {
@@ -115,7 +139,13 @@ func scanFiles(ctx context.Context, root *os.Root, watch *scanWatch, exclude fun
 					next.dir.release()
 					continue
 				}
-				file, err := readFile(ctx, next.dir.root, next.leaf, next.info, buffer)
+				var file File
+				var err error
+				if options.Read != nil {
+					file, err = options.Read(ctx, next.dir.root, next.leaf, next.name, next.info, buffer)
+				} else {
+					file, err = readFile(ctx, next.dir.root, next.leaf, next.info, buffer)
+				}
 				next.dir.release()
 				if err != nil {
 					cancel(fmt.Errorf("%s: %w", next.name, err))

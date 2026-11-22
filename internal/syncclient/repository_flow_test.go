@@ -70,21 +70,21 @@ func TestMissingRootAndRelocationKeepTheAcknowledgedRevision(t *testing.T) {
 	engine := NewEngine(config, db, nil, identify, nil)
 	engine.hub = api{config.Hub, server.Client(), fixtureToken{}}
 	_, missing := compare(nil, state.files)
-	progress, _, _, err := engine.cycle(ctx, original, &scanState{}, nil, nil, true, deletionFingerprint(missing), t.Logf)
+	progress, _, _, err := engine.cycle(ctx, original, &scanState{}, nil, nil, true, deletionFingerprint(missing), t.Logf, nil)
 	if !errors.Is(err, ErrFolderNotFound) || progress.Revision != remote.Revision || progress.DeleteCount != 0 {
 		t.Fatalf("missing root must keep its revision without deletions: %+v, %v", progress, err)
 	}
 
 	unconfirmed := original
 	unconfirmed.Folder = newFolder
-	if _, _, _, err := engine.cycle(ctx, unconfirmed, &scanState{}, nil, nil, true, "", t.Logf); err == nil {
+	if _, _, _, err := engine.cycle(ctx, unconfirmed, &scanState{}, nil, nil, true, "", t.Logf, nil); err == nil {
 		t.Fatal("a different directory was accepted without explicit relocation")
 	}
 	moved, err := RelocateProject(original, newFolder, identify)
 	if err != nil {
 		t.Fatal(err)
 	}
-	progress, _, _, err = engine.cycle(ctx, moved, &scanState{}, nil, nil, true, "", t.Logf)
+	progress, _, _, err = engine.cycle(ctx, moved, &scanState{}, nil, nil, true, "", t.Logf, nil)
 	if err != nil || progress.Revision != 1 || progress.IndexedAt == nil || !progress.IndexedAt.Equal(indexedAt) {
 		t.Fatalf("relocation changed the published state: %+v, %v", progress, err)
 	}
@@ -143,7 +143,7 @@ func TestDeletionDoesNotCommitIfTheRootDisappearsAfterPlanning(t *testing.T) {
 	engine := NewEngine(config, db, nil, func(*os.Root) (string, error) { return "source-folder", nil }, nil)
 	engine.hub = api{config.Hub, server.Client(), fixtureToken{}}
 	changes := []batchChange{{fileChange: fileChange{Path: "Module.bsl", Action: "delete", PreviousSHA256: strings.Repeat("b", 64)}}}
-	if _, err := engine.transfer(ctx, root, project, "source-folder", id, &state, changes, false); !errors.Is(err, ErrFolderNotFound) {
+	if _, err := engine.transfer(ctx, root, project, "source-folder", id, &state, changes, false, &uploadStats{}); !errors.Is(err, ErrFolderNotFound) {
 		t.Fatalf("deletion must stop with a missing root error: %v", err)
 	}
 }

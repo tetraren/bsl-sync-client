@@ -27,7 +27,7 @@ func TestHubAddressResolvesBrowserLogin(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"resource": origin + "/sync", "authorization_servers": []string{issuer},
-				"scopes_supported": []string{Scope}, "client_id": clientID,
+				"scopes_supported": []string{Scope}, "client_id": clientID, "hub_version": "0.3.7",
 			})
 		case "GET /casdoor/.well-known/openid-configuration":
 			_ = json.NewEncoder(w).Encode(discovery{issuer, issuer + "/authorize", issuer + "/token", []string{"S256"}})
@@ -62,7 +62,7 @@ func TestHubAddressResolvesBrowserLogin(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	config, err := discoverConnection(ctx, server.Client(), Config{Hub: server.URL + "/sync"})
-	if err != nil || config.Issuer != server.URL+"/casdoor" || config.ClientID != clientID {
+	if err != nil || config.Issuer != server.URL+"/casdoor" || config.ClientID != clientID || config.HubVersion != "0.3.7" {
 		t.Fatalf("could not resolve settings from the Hub address: %v", err)
 	}
 	vault := &labVault{}

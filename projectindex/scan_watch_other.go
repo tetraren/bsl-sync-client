@@ -12,6 +12,10 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
+func WatchTree(context.Context, string, func(string, bool), func(error, bool)) (func(), error) {
+	return nil, errors.ErrUnsupported
+}
+
 func newScanWatch(ctx context.Context, cancel context.CancelCauseFunc, root *os.Root, folder, _ string, exclude func(string) bool) (*scanWatch, error) {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {

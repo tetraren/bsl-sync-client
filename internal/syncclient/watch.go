@@ -2,13 +2,62 @@ package syncclient
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
+	"bsl-sync-client/projectindex"
 	"github.com/fsnotify/fsnotify"
 )
+
+func (e *Engine) watchProject(ctx context.Context, project Project, notes *changesSeen, lost chan<- struct{}) (*fsnotify.Watcher, func()) {
+	onError := func(err error) {
+		e.logFailure(project.Name, "Ошибка наблюдения за папкой", err)
+	}
+	stop, err := projectindex.WatchTree(ctx, project.Folder, func(name string, modified bool) {
+		for part := range strings.SplitSeq(name, "/") {
+			if skipDirectory(part) {
+				return
+			}
+		}
+		// Directory timestamp notifications can follow a normal file write.
+		// For non-source paths leave creates, renames and removals visible.
+		if !modified || selectedFile(name) {
+			notes.mark(name)
+		}
+	}, func(err error, terminal bool) {
+		if ctx.Err() != nil {
+			return
+		}
+		onError(err)
+		notes.mark("")
+		if terminal {
+			select {
+			case lost <- struct{}{}:
+			default:
+			}
+		}
+	})
+	if err == nil {
+		return nil, stop
+	}
+	if !errors.Is(err, errors.ErrUnsupported) && !errors.Is(err, fs.ErrNotExist) {
+		onError(err)
+	}
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		onError(err)
+		return nil, func() {}
+	}
+	go notes.listen(ctx, watcher, project.Folder, onError)
+	if err := watcher.Add(project.Folder); err != nil {
+		onError(err)
+	}
+	return watcher, func() { _ = watcher.Close() }
+}
 
 type changesSeen struct {
 	wake  chan struct{}

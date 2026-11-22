@@ -46,7 +46,12 @@ func (f File) Matches(root *os.Root, name string) bool {
 		return false
 	}
 	before, err := root.Lstat(name)
-	if err != nil || !before.Mode().IsRegular() || isLink(before) || f.Size != before.Size() || f.MtimeNS != before.ModTime().UnixNano() {
+	return err == nil && f.MatchesInfo(root, name, before)
+}
+
+// MatchesInfo reuses metadata already obtained from a directory listing.
+func (f File) MatchesInfo(root *os.Root, name string, before fs.FileInfo) bool {
+	if f.Stamp == "" || !before.Mode().IsRegular() || isLink(before) || f.Size != before.Size() || f.MtimeNS != before.ModTime().UnixNano() {
 		return false
 	}
 	handle, err := root.Open(name)

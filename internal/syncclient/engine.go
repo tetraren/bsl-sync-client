@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"bsl-sync-client/projectindex"
@@ -64,12 +65,15 @@ func (e *Engine) logFailure(project, operation string, err error) {
 }
 
 type scanState struct {
-	files   map[string]fileState
-	dirs    map[string]bool
-	rootID  string
-	missing string
-	since   time.Time
-	remote  status
+	files               map[string]fileState
+	dirs                map[string]bool
+	rootID              string
+	missing             string
+	since               time.Time
+	remote              status
+	binding             *repositoryState
+	dirty               map[string]bool
+	compareAll, startup bool
 }
 
 func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan Check, report func(Progress), event func(time.Time, string)) {
@@ -79,18 +83,9 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 		}
 	}
 	notes := newChangesSeen()
-	watcher, err := fsnotify.NewWatcher()
-	if err == nil {
-		defer watcher.Close()
-		go notes.listen(ctx, watcher, project.Folder, func(err error) {
-			e.logFailure(project.Name, "Ошибка наблюдения за папкой", err)
-		})
-		if err := watcher.Add(project.Folder); err != nil {
-			e.logFailure(project.Name, "Не удалось включить наблюдение за папкой", err)
-		}
-	} else {
-		e.logFailure(project.Name, "Не удалось запустить наблюдение за файлами", err)
-	}
+	watchLost := make(chan struct{}, 1)
+	watcher, closeWatch := e.watchProject(ctx, project, notes, watchLost)
+	defer func() { closeWatch() }()
 	interval := e.config.CheckInterval()
 	periodic := time.NewTicker(max(2*time.Minute, interval))
 	defer periodic.Stop()
@@ -150,6 +145,11 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 			if delay, pending := notes.delay(interval); due == nil && pending {
 				schedule(delay)
 			}
+		case <-watchLost:
+			closeWatch()
+			watcher, closeWatch = e.watchProject(ctx, project, notes, watchLost)
+			full = true
+			schedule(0)
 		case <-periodic.C:
 			full = true
 			schedule(0)
@@ -165,12 +165,13 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 		case <-due:
 			due = nil
 			names, overflow := notes.take()
-			next, recheck, scanned, err := e.cycle(ctx, project, &cache, watcher, names, full || overflow, approval, emit)
+			next, recheck, scanned, err := e.cycle(ctx, project, &cache, watcher, names, full || overflow, approval, emit, report)
 			if ctx.Err() != nil {
 				return
 			}
 			publish(next, err)
 			if err != nil {
+				cache.binding = nil
 				folderMissing := errors.Is(err, ErrFolderNotFound)
 				if folderMissing {
 					approval, cache.missing = "", ""
@@ -192,17 +193,21 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 }
 
 func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, watcher *fsnotify.Watcher,
-	touches map[string]bool, forceFull bool, approval string, emit func(string, ...any)) (Progress, bool, bool, error) {
+	touches map[string]bool, forceFull bool, approval string, emit func(string, ...any), report func(Progress)) (Progress, bool, bool, error) {
 	release, guardErr := e.db.exchangeGuard(ctx)
 	if guardErr != nil {
 		return progressFrom(cache.remote), false, false, guardErr
 	}
 	defer release()
 	id := bindingID(e.config, project)
-	state, err := e.db.read(ctx, id)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return progressFrom(cache.remote), false, false, err
+	if cache.binding == nil {
+		state, err := e.db.read(ctx, id)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return progressFrom(cache.remote), false, false, err
+		}
+		cache.binding = &state
 	}
+	state := cache.binding
 	if cache.remote.Project == "" {
 		if state.observed.Project == project.Name && state.observed.Owner == state.owner && state.observed.Revision == state.revision {
 			cache.remote = state.observed
@@ -215,6 +220,12 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 		}
 	}
 	progress := progressFrom(cache.remote)
+	showStage := func(active Progress, message string) {
+		if report != nil && ctx.Err() == nil {
+			active.Message = message
+			report(active)
+		}
+	}
 	root, rootID, err := openFolder(project.Folder, e.identify)
 	if err != nil {
 		return progress, false, false, err
@@ -226,18 +237,20 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 	if state.rootID != "" && state.rootID != rootID && project.FolderID == "" {
 		return progress, false, false, errors.New("имя репозитория привязано к прежней папке. Для переноса выберите «Переместить...». Если серверная копия уже удалена, выберите «Убрать...» и добавьте папку заново")
 	}
-	full := forceFull || cache.files == nil || needsFullScan(root.FS(), touches, cache.dirs, cache.files)
+	if cache.dirty == nil {
+		cache.dirty = make(map[string]bool)
+	}
+	for name := range touches {
+		cache.dirty[name] = true
+	}
+	starting := cache.files == nil
+	full := forceFull || starting || cache.missing != "" || needsFullScan(root.FS(), touches, cache.dirs, cache.files)
 	attached := false
 	if full {
-		known, err := projectindex.Snapshot(ctx, e.db.db, rootID, selectedFile)
-		if err != nil {
-			return progress, false, false, err
-		}
-		// A queued filesystem event takes precedence over an existing observation.
-		for name := range touches {
-			delete(known, name)
-		}
-		files, dirs, scanErr := scanFolderUsing(ctx, root, known)
+		showStage(progress, "Подготовка локального индекса…")
+		files, dirs, scanErr := e.scanLocal(ctx, id, rootID, root, cache.files, touches, func(message string) {
+			showStage(progress, message)
+		})
 		if ctx.Err() != nil {
 			return progress, false, false, ctx.Err()
 		}
@@ -249,10 +262,13 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 			return progress, false, false, scanErr
 		}
 		cache.files, cache.dirs, cache.rootID = files, dirs, rootID
+		cache.compareAll = true
+		cache.startup = cache.startup || starting
 		attached = watchDirectories(watcher, project.Folder, dirs, func(err error) {
 			e.logFailure(project.Name, "Не удалось включить наблюдение за вложенной папкой", err)
 		})
 	} else {
+		observed := make(map[string]fileState)
 		for name := range touches {
 			if !selectedFile(name) {
 				continue
@@ -261,6 +277,12 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 			if err != nil {
 				return progress, false, false, fmt.Errorf("%s: %w", name, err)
 			}
+			observed[name] = file
+		}
+		if err := e.db.rememberFiles(ctx, id, rootID, cache.files, observed, false); err != nil {
+			return progress, false, false, err
+		}
+		for name, file := range observed {
 			cache.files[name] = file
 		}
 	}
@@ -273,30 +295,48 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 		state.rootID = rootID
 	}
 	updates, waitForDelete := cache.changes(state.files, full, approval, &progress)
+	clean := func() {
+		clear(cache.dirty)
+		cache.compareAll, cache.startup = false, false
+	}
 	if len(updates) == 0 && state.pendingID == "" {
 		// Even a full control scan stays local if the acknowledged contents match.
+		clean()
 		return waitingProgress(progress, waitForDelete), attached || waitForDelete, true, nil
 	}
 
+	showStage(progress, "Подготовка синхронизации…")
 	remote, err := e.hub.projectStatus(ctx, project.Name, state.owner == "")
 	if err != nil {
 		return progress, attached || waitForDelete, true, err
 	}
 	previousRevision, pendingCount := state.revision, len(state.pending)
-	if err := e.matchRemote(ctx, id, rootID, &state, remote); err != nil {
+	if err := e.matchRemote(ctx, id, rootID, state, remote); err != nil {
 		return progress, attached || waitForDelete, true, err
 	}
 	e.observeStatus(ctx, id, cache, remote)
 	synchronized := 0
+	var traffic uploadStats
+	bulk := false
 	defer func() {
 		if synchronized > 0 {
 			emit("Синхронизировано [%s] %d %s", project.Name, synchronized, filesWord(synchronized))
+		}
+		if bulk && traffic.batches.Load()+traffic.singles.Load() > 0 {
+			emit("Загрузки [%s] — пакетных %d, пофайловых %d", project.Name, traffic.batches.Load(), traffic.singles.Load())
 		}
 	}()
 	if state.revision != previousRevision {
 		synchronized = pendingCount // The Hub applied a batch whose response had been lost.
 		progress = progressFrom(remote)
+		cache.compareAll = true
 		updates, waitForDelete = cache.changes(state.files, full, approval, &progress)
+	}
+	if len(updates) == 0 && state.pendingID != "" && !waitForDelete && progress.DeleteCount == 0 {
+		// The Hub still has the base revision, but the edit has since been reverted.
+		if err := e.db.discardPending(ctx, id, state); err != nil {
+			return progress, attached, true, err
+		}
 	}
 	if len(updates) > 0 && (state.revision == 0 || len(updates) > 100) {
 		emit("Начало синхронизации [%s] %d %s...", project.Name, len(updates), filesWord(len(updates)))
@@ -308,9 +348,47 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 		return next
 	}
 	progress = withStatus(remote)
+	totalFiles := 0
+	for _, change := range updates {
+		if change.Action != "delete" {
+			totalFiles++
+		}
+	}
+	bulk = totalFiles > 1
+	if bulk {
+		// Report the protocol negotiated by the first nonempty plan in the series.
+		traffic.onPlan = func(p plan) {
+			traffic.onPlan = nil
+			if !p.BatchUpload {
+				emit("Режим передачи [%s] — Hub не объявил поддержку пакетов, файлы отправляются по одному", project.Name)
+			}
+		}
+	}
+	if totalFiles > 0 {
+		if cache.startup {
+			traffic.files.Store(int64(len(cache.files) - totalFiles))
+			totalFiles = len(cache.files)
+		}
+		base := progress
+		showUpload := func(count int64) {
+			showStage(base, fmt.Sprintf("Выгрузка на BSL Hub [%d/%d]", count, totalFiles))
+		}
+		showUpload(traffic.files.Load())
+		if report != nil {
+			stop := reportUploadProgress(ctx, e.config.CheckInterval(), &traffic.files, showUpload)
+			defer stop()
+		}
+	} else if len(updates) > 0 {
+		showStage(progress, "Удаление файлов на BSL Hub…")
+	}
+	updates, pendingLength := resumePlan(updates, state.pending)
 	for len(updates) > 0 {
-		n := batchLength(updates)
-		remote, err = e.transfer(ctx, root, project, rootID, id, &state, updates[:n], n < len(updates))
+		n := pendingLength
+		if n == 0 {
+			n = batchLength(updates)
+		}
+		pendingLength = 0
+		remote, err = e.transfer(ctx, root, project, rootID, id, state, updates[:n], n < len(updates), &traffic)
 		if err != nil {
 			return progress, attached || waitForDelete, true, err
 		}
@@ -319,10 +397,38 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 		progress = withStatus(remote)
 		updates = updates[n:]
 	}
+	clean()
 	return waitingProgress(progress, waitForDelete), attached || waitForDelete, true, nil
 }
 
+func reportUploadProgress(ctx context.Context, interval time.Duration, uploaded *atomic.Int64, report func(int64)) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	ticker := time.NewTicker(interval)
+	last := uploaded.Load()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if count := uploaded.Load(); count != last {
+					last = count
+					report(count)
+				}
+			}
+		}
+	}()
+	// Deliver the final cycle state only after its progress reporter has stopped.
+	return func() { cancel(); <-done }
+}
+
 func (c *scanState) changes(acknowledged map[string]fileState, full bool, approval string, progress *Progress) ([]batchChange, bool) {
+	if !c.compareAll {
+		return compareTouched(c.files, acknowledged, c.dirty), false
+	}
 	updates, missing := compare(c.files, acknowledged)
 	if len(missing) == 0 {
 		c.missing = ""
@@ -454,25 +560,62 @@ func filesWord(n int) string {
 
 func compare(local, acknowledged map[string]fileState) (updates, deletes []batchChange) {
 	for name, file := range local {
-		old, exists := acknowledged[name]
-		if exists && old.Size == file.Size && old.Hash == file.Hash {
-			continue
-		}
-		action := "add"
-		if exists {
-			action = "modify"
-		}
-		updates = append(updates, batchChange{fileChange{Path: name, Action: action, Size: file.Size, SHA256: file.Hash}, file.Mtime})
+		updates = appendUpdate(updates, name, file, acknowledged)
 	}
 	for name, old := range acknowledged {
 		if _, exists := local[name]; !exists {
 			deletes = append(deletes, batchChange{fileChange: fileChange{Path: name, Action: "delete", PreviousSHA256: old.Hash}})
 		}
 	}
-	byPath := func(a, b batchChange) int { return strings.Compare(a.Path, b.Path) }
-	slices.SortFunc(updates, byPath)
-	slices.SortFunc(deletes, byPath)
+	sortChanges(updates)
+	sortChanges(deletes)
 	return updates, deletes
+}
+
+func sortChanges(changes []batchChange) {
+	slices.SortFunc(changes, func(a, b batchChange) int { return strings.Compare(a.Path, b.Path) })
+}
+
+func appendUpdate(updates []batchChange, name string, file fileState, acknowledged map[string]fileState) []batchChange {
+	old, exists := acknowledged[name]
+	action := "add"
+	if exists {
+		if old.Size == file.Size && old.Hash == file.Hash {
+			return updates
+		}
+		action = "modify"
+	}
+	return append(updates, batchChange{
+		fileChange: fileChange{Path: name, Action: action, Size: file.Size, SHA256: file.Hash},
+		Mtime:      file.Mtime, Stamp: file.Stamp,
+	})
+}
+
+// Keep a still-valid pending plan together even if additional names now sort
+// before it. The Hub can return only the files missing from that original plan.
+func resumePlan(updates, pending []batchChange) ([]batchChange, int) {
+	if len(pending) == 0 || len(pending) > len(updates) {
+		return updates, 0
+	}
+	byPath := make(map[string]batchChange, len(updates))
+	for _, update := range updates {
+		byPath[update.Path] = update
+	}
+	order := make([]batchChange, 0, len(updates))
+	for _, previous := range pending {
+		current, found := byPath[previous.Path]
+		if !found || current.fileChange != previous.fileChange {
+			return updates, 0
+		}
+		order = append(order, current)
+		delete(byPath, previous.Path)
+	}
+	for _, update := range updates {
+		if _, keep := byPath[update.Path]; keep {
+			order = append(order, update)
+		}
+	}
+	return order, len(pending)
 }
 
 func deletionFingerprint(missing []batchChange) string {
@@ -505,7 +648,7 @@ func (e *Engine) checkRoot(folder, rootID string) error {
 }
 
 func (e *Engine) transfer(ctx context.Context, root *os.Root, project Project, rootID, id string,
-	state *repositoryState, changes []batchChange, more bool) (status, error) {
+	state *repositoryState, changes []batchChange, more bool, traffic *uploadStats) (status, error) {
 	var done status
 	if err := e.checkRoot(project.Folder, rootID); err != nil {
 		return done, err
@@ -514,11 +657,14 @@ func (e *Engine) transfer(ctx context.Context, root *os.Root, project Project, r
 	if err != nil {
 		return done, err
 	}
+	if traffic.onPlan != nil && len(p.Upload) > 0 {
+		traffic.onPlan(p)
+	}
 	if err := e.db.prepare(ctx, id, p.ID, state.revision, changes); err != nil {
 		return done, err
 	}
 	state.pendingID, state.pending = p.ID, changes
-	if err := e.upload(ctx, root, project.Name, p, changes); err != nil {
+	if err := e.upload(ctx, root, project.Name, p, changes, traffic); err != nil {
 		return done, err
 	}
 	current, identity, err := openFolder(project.Folder, e.identify)
@@ -533,6 +679,13 @@ func (e *Engine) transfer(ctx context.Context, root *os.Root, project Project, r
 		if change.Action == "delete" {
 			if _, err := current.Lstat(change.Path); !errors.Is(err, fs.ErrNotExist) {
 				return done, fmt.Errorf("%s: состояние файла изменилось, удаление отложено", change.Path)
+			}
+			continue
+		}
+		if change.Stamp != "" {
+			observed := projectindex.File{Size: change.Size, MtimeNS: change.Mtime, SHA256: change.SHA256, Stamp: change.Stamp}
+			if !observed.Matches(current, change.Path) {
+				return done, fmt.Errorf("%s: %w", change.Path, errUnstable)
 			}
 			continue
 		}
@@ -557,21 +710,35 @@ func (e *Engine) transfer(ctx context.Context, root *os.Root, project Project, r
 	return done, e.db.acknowledge(ctx, id, state, done)
 }
 
-func (e *Engine) upload(ctx context.Context, root *os.Root, project string, p plan, changes []batchChange) error {
+type uploadStats struct {
+	files, batches, singles atomic.Int64
+	onPlan                  func(plan)
+}
+
+func (e *Engine) upload(ctx context.Context, root *os.Root, project string, p plan, changes []batchChange, traffic *uploadStats) error {
 	planned := make(map[string]batchChange)
 	for _, change := range changes {
 		if change.Action != "delete" {
 			planned[change.Path] = change
 		}
 	}
-	queue := make(chan batchChange, len(p.Upload))
+	files := make([]batchChange, 0, len(p.Upload))
 	for _, name := range p.Upload {
 		change, ok := planned[name]
 		if !ok {
 			return errors.New("Hub запросил файл вне плана")
 		}
 		delete(planned, name)
-		queue <- change
+		files = append(files, change)
+	}
+	if len(planned) > 0 {
+		// The Hub already verified these files in an earlier attempt.
+		traffic.files.Add(int64(len(planned)))
+	}
+	groups := uploadGroups(files, p)
+	queue := make(chan []batchChange, len(groups))
+	for _, group := range groups {
+		queue <- group
 	}
 	close(queue)
 	ctx, cancel := context.WithCancel(ctx)
@@ -581,20 +748,23 @@ func (e *Engine) upload(ctx context.Context, root *os.Root, project string, p pl
 	var first error
 	for range min(2, len(queue)) {
 		wg.Go(func() {
-			for change := range queue {
+			for group := range queue {
 				select {
 				case <-ctx.Done():
 					return
 				case e.uploads <- struct{}{}:
 				}
-				data, err := compressFile(ctx, root, change)
-				if err == nil {
-					err = e.hub.upload(ctx, project, p.ID, change.Path, data)
-				}
+				err := e.hub.sendUploadGroup(ctx, root, project, p.ID, group)
 				<-e.uploads
 				if err != nil {
-					once.Do(func() { first = fmt.Errorf("%s: %w", change.Path, err); cancel() })
+					once.Do(func() { first = err; cancel() })
 					return
+				}
+				traffic.files.Add(int64(len(group)))
+				if len(group) > 1 {
+					traffic.batches.Add(1)
+				} else {
+					traffic.singles.Add(1)
 				}
 			}
 		})

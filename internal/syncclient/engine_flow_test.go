@@ -1,7 +1,10 @@
 package syncclient
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 type fixtureToken struct{}
@@ -30,6 +35,12 @@ func (fixtureToken) Access(context.Context) (string, error) { return "fixture", 
 func (fixtureToken) Invalidate(string)                      {}
 
 func TestWatcherSkipsUnchangedFilesAndReportsEachTransfer(t *testing.T) {
+	t.Run("old Hub", func(t *testing.T) { testWatcherTransfer(t, false, 0) })
+	t.Run("batch Hub", func(t *testing.T) { testWatcherTransfer(t, true, 0) })
+	t.Run("wider batch Hub", func(t *testing.T) { testWatcherTransfer(t, true, maxBatchFileSize) })
+}
+
+func testWatcherTransfer(t *testing.T, batchUpload bool, advertisedLimit int64) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	temp := t.TempDir()
@@ -46,9 +57,12 @@ func TestWatcherSkipsUnchangedFilesAndReportsEachTransfer(t *testing.T) {
 	var lock sync.Mutex
 	var revision int64
 	var planned, uploaded, calls, puts int
+	var wireBytes int64
+	var pending map[string]fileChange
 	var planID string
 	owner := "54efe865-c7b1-4285-85ca-9a83ac24022f"
 	project := Project{Name: "sample", Folder: repo}
+	bulkProgress := make(chan struct{}, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		lock.Lock()
 		defer lock.Unlock()
@@ -65,6 +79,14 @@ func TestWatcherSkipsUnchangedFilesAndReportsEachTransfer(t *testing.T) {
 		case "GET /sync/v1/status":
 			statusReply()
 		case "POST /sync/v1/plan":
+			if revision == 2 {
+				// Hold the last two files until a UI report arrives for the first 128.
+				select {
+				case <-bulkProgress:
+				case <-r.Context().Done():
+					return
+				}
+			}
 			var update struct {
 				Base    int64        `json:"baseRevision"`
 				Changes []fileChange `json:"changes"`
@@ -76,9 +98,11 @@ func TestWatcherSkipsUnchangedFilesAndReportsEachTransfer(t *testing.T) {
 			}
 			planID = fmt.Sprintf("%064x", revision+1)
 			planned, uploaded = len(update.Changes), 0
-			batch := plan{ID: planID}
+			batch := plan{ID: planID, BatchUpload: batchUpload, BatchMaxFileBytes: advertisedLimit}
+			pending = make(map[string]fileChange, len(update.Changes))
 			for _, change := range update.Changes {
 				batch.Upload = append(batch.Upload, change.Path)
+				pending[change.Path] = change
 			}
 			jsonReply(batch)
 		case "PUT /sync/v1/files":
@@ -87,6 +111,23 @@ func TestWatcherSkipsUnchangedFilesAndReportsEachTransfer(t *testing.T) {
 			}
 			uploaded++
 			puts++
+			wireBytes += r.ContentLength
+			w.WriteHeader(http.StatusNoContent)
+		case "PUT /sync/v1/batch":
+			if !batchUpload || r.Header.Get("Content-Encoding") != "zstd" || r.URL.Query().Get("planId") != planID {
+				t.Error("unexpected batch upload")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			count, err := verifyBatch(r.Body, pending)
+			if err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			uploaded += count
+			puts++
+			wireBytes += r.ContentLength
 			w.WriteHeader(http.StatusNoContent)
 		case "POST /sync/v1/commit":
 			if planned == 0 || uploaded != planned {
@@ -124,7 +165,19 @@ func TestWatcherSkipsUnchangedFilesAndReportsEachTransfer(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		engine.RunProject(ctx, project, checks, func(p Progress) { reports <- p }, func(_ time.Time, message string) {
+		var started time.Time
+		engine.RunProject(ctx, project, checks, func(p Progress) {
+			switch p.Message {
+			case "Выгрузка на BSL Hub [0/130]":
+				started = time.Now()
+			case "Выгрузка на BSL Hub [128/130]":
+				if started.IsZero() || time.Since(started) < cfg.CheckInterval() {
+					t.Error("upload counter updated before the check interval")
+				}
+				bulkProgress <- struct{}{}
+			}
+			reports <- p
+		}, func(_ time.Time, message string) {
 			events <- message
 		})
 	}()
@@ -141,20 +194,32 @@ func TestWatcherSkipsUnchangedFilesAndReportsEachTransfer(t *testing.T) {
 			t.Fatalf("timed out waiting for %q", want)
 		}
 	}
-	awaitReport := func() {
+	awaitReport := func(doneRevision int64, stages ...string) {
 		t.Helper()
-		select {
-		case p := <-reports:
-			if p.Message != "Синхронизировано" {
-				t.Fatalf("unexpected progress: %+v", p)
+		for {
+			select {
+			case p := <-reports:
+				message := p.Message
+				if message == "Сверка локального индекса…" {
+					message = "Индексация файлов…"
+				}
+				if len(stages) > 0 && message == stages[0] {
+					stages = stages[1:]
+				}
+				if p.Message == "Синхронизировано" && p.Revision == doneRevision {
+					if len(stages) > 0 {
+						t.Fatalf("missing progress stages: %v", stages)
+					}
+					return
+				}
+			case <-ctx.Done():
+				t.Fatal("sync did not report its result")
 			}
-		case <-ctx.Done():
-			t.Fatal("sync did not report its result")
 		}
 	}
 	wantEvent("Начало синхронизации [sample] 1 файл...")
 	wantEvent("Синхронизировано [sample] 1 файл")
-	awaitReport()
+	awaitReport(1, "Индексация файлов…", "Выгрузка на BSL Hub [0/1]")
 
 	lock.Lock()
 	initialCalls := calls
@@ -164,7 +229,7 @@ func TestWatcherSkipsUnchangedFilesAndReportsEachTransfer(t *testing.T) {
 	}
 	// The manual control pass must also stay local for unchanged contents.
 	checks <- Check{}
-	awaitReport()
+	awaitReport(1)
 	lock.Lock()
 	unchanged := calls == initialCalls
 	lock.Unlock()
@@ -176,8 +241,15 @@ func TestWatcherSkipsUnchangedFilesAndReportsEachTransfer(t *testing.T) {
 	if err := os.Mkdir(added, 0700); err != nil {
 		t.Fatal(err)
 	}
+	sourceBytes := len(content)
+	largeModule := bytes.Repeat(content, 4096)
 	for i := range 130 {
-		if err := os.WriteFile(filepath.Join(added, fmt.Sprintf("Module%d.bsl", i)), content, 0600); err != nil {
+		moduleBytes := content
+		if advertisedLimit > 0 && i < 2 {
+			moduleBytes = largeModule
+		}
+		sourceBytes += len(moduleBytes)
+		if err := os.WriteFile(filepath.Join(added, fmt.Sprintf("Module%d.bsl", i)), moduleBytes, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -186,11 +258,64 @@ func TestWatcherSkipsUnchangedFilesAndReportsEachTransfer(t *testing.T) {
 	}
 	// The Windows notification should drive the bulk transfer without a manual check.
 	wantEvent("Начало синхронизации [sample] 130 файлов...")
-	wantEvent("Синхронизировано [sample] 130 файлов")
-	lock.Lock()
-	gotRevision, gotPuts := revision, puts
-	lock.Unlock()
-	if gotRevision != 3 || gotPuts != 131 {
-		t.Fatalf("expected 3 revisions with 131 total uploads; got %d revisions, %d uploads", gotRevision, gotPuts)
+	if !batchUpload {
+		wantEvent("Режим передачи [sample] — Hub не объявил поддержку пакетов, файлы отправляются по одному")
 	}
+	wantEvent("Синхронизировано [sample] 130 файлов")
+	awaitReport(3, "Индексация файлов…", "Выгрузка на BSL Hub [0/130]", "Выгрузка на BSL Hub [128/130]")
+	if batchUpload {
+		wantEvent("Загрузки [sample] — пакетных 2, пофайловых 0")
+	} else {
+		wantEvent("Загрузки [sample] — пакетных 0, пофайловых 130")
+	}
+	lock.Lock()
+	gotRevision, gotPuts, gotBytes := revision, puts, wireBytes
+	lock.Unlock()
+	wantPuts := 131
+	if batchUpload {
+		wantPuts = 3 // One single-file upload, then a group of 128 and a group of 2.
+	}
+	if gotRevision != 3 || gotPuts != wantPuts {
+		t.Fatalf("expected 3 revisions with %d total uploads; got %d revisions, %d uploads", wantPuts, gotRevision, gotPuts)
+	}
+	t.Logf("%d upload requests, %d bytes of zstd bodies for %d uncompressed bytes", gotPuts, gotBytes, sourceBytes)
+}
+
+func verifyBatch(body io.Reader, pending map[string]fileChange) (int, error) {
+	decoder, err := zstd.NewReader(body)
+	if err != nil {
+		return 0, err
+	}
+	defer decoder.Close()
+	var header [6]byte
+	if _, err := io.ReadFull(decoder, header[:]); err != nil || string(header[:4]) != "BSL1" {
+		return 0, fmt.Errorf("invalid batch header: %v", err)
+	}
+	count := int(binary.BigEndian.Uint16(header[4:]))
+	for range count {
+		if _, err := io.ReadFull(decoder, header[:]); err != nil {
+			return 0, err
+		}
+		name := make([]byte, binary.BigEndian.Uint16(header[:2]))
+		size := int64(binary.BigEndian.Uint32(header[2:]))
+		if _, err := io.ReadFull(decoder, name); err != nil {
+			return 0, err
+		}
+		change, ok := pending[string(name)]
+		if !ok || size != change.Size {
+			return 0, fmt.Errorf("unexpected entry %s", name)
+		}
+		hash := sha256.New()
+		if _, err := io.CopyN(hash, decoder, size); err != nil {
+			return 0, err
+		}
+		if fmt.Sprintf("%x", hash.Sum(nil)) != change.SHA256 {
+			return 0, fmt.Errorf("invalid content for %s", name)
+		}
+		delete(pending, string(name))
+	}
+	if _, err := io.ReadFull(decoder, header[:1]); err != io.EOF {
+		return 0, fmt.Errorf("unexpected batch suffix: %v", err)
+	}
+	return count, nil
 }

@@ -33,7 +33,18 @@ type Stats struct {
 	PublishMS int64 `json:"publish_ms"`
 }
 
+var ErrFileChanged = errors.New("файл изменился во время чтения")
+
 func readFile(ctx context.Context, root *os.Root, name string, before fs.FileInfo, buffer []byte) (File, error) {
+	return ReadObserved(ctx, root, name, before, buffer, nil)
+}
+
+// ReadObserved hashes a version checked before and after the read. A writer can
+// consume the same bytes, for example to compress a file for upload.
+func ReadObserved(ctx context.Context, root *os.Root, name string, before fs.FileInfo, buffer []byte, destination io.Writer) (File, error) {
+	if !before.Mode().IsRegular() || isLink(before) || len(buffer) == 0 {
+		return File{}, errors.New("ожидался обычный файл и непустой буфер чтения")
+	}
 	f, err := root.Open(name)
 	if err != nil {
 		return File{}, err
@@ -47,7 +58,7 @@ func readFile(ctx context.Context, root *os.Root, name string, before fs.FileInf
 		return File{}, err
 	}
 	if !same(opened) {
-		return File{}, fmt.Errorf("файл изменился: %s", name)
+		return File{}, ErrFileChanged
 	}
 	stamp := fileStamp(f)
 	digest := sha256.New()
@@ -59,9 +70,18 @@ func readFile(ctx context.Context, root *os.Root, name string, before fs.FileInf
 		n, err := f.Read(buffer)
 		size += int64(n)
 		if size > before.Size() {
-			return File{}, fmt.Errorf("файл вырос: %s", name)
+			return File{}, ErrFileChanged
 		}
 		digest.Write(buffer[:n])
+		if destination != nil && n > 0 {
+			written, writeErr := destination.Write(buffer[:n])
+			if writeErr != nil {
+				return File{}, writeErr
+			}
+			if written != n {
+				return File{}, io.ErrShortWrite
+			}
+		}
 		if err == io.EOF {
 			break
 		}
@@ -74,7 +94,7 @@ func readFile(ctx context.Context, root *os.Root, name string, before fs.FileInf
 		return File{}, err
 	}
 	if !same(after) || size != before.Size() || fileStamp(f) != stamp {
-		return File{}, fmt.Errorf("файл изменился: %s", name)
+		return File{}, ErrFileChanged
 	}
 	return File{size, after.ModTime().UnixNano(), hex.EncodeToString(digest.Sum(nil)), stamp}, nil
 }
