@@ -211,8 +211,13 @@ func (a api) upload(ctx context.Context, name, planID, path string, data []byte)
 	return a.request(ctx, http.MethodPut, "files?"+query.Encode(), "zstd", data, nil)
 }
 
-func (a api) commit(ctx context.Context, name, planID string) (status, error) {
+func (a api) commit(ctx context.Context, name, planID string, more bool) (status, error) {
 	var value status
-	err := a.post(ctx, "commit", map[string]string{"project": name, "planId": planID}, &value)
+	endpoint := "commit"
+	if more {
+		// A v1 Hub that predates this scheduling hint ignores the query parameter.
+		endpoint += "?more=1"
+	}
+	err := a.post(ctx, endpoint, map[string]string{"project": name, "planId": planID}, &value)
 	return value, err
 }

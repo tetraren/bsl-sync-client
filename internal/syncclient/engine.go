@@ -310,7 +310,7 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 	progress = withStatus(remote)
 	for len(updates) > 0 {
 		n := batchLength(updates)
-		remote, err = e.transfer(ctx, root, project, rootID, id, &state, updates[:n])
+		remote, err = e.transfer(ctx, root, project, rootID, id, &state, updates[:n], n < len(updates))
 		if err != nil {
 			return progress, attached || waitForDelete, true, err
 		}
@@ -491,7 +491,7 @@ func (e *Engine) checkRoot(folder, rootID string) error {
 }
 
 func (e *Engine) transfer(ctx context.Context, root *os.Root, project Project, rootID, id string,
-	state *repositoryState, changes []batchChange) (status, error) {
+	state *repositoryState, changes []batchChange, more bool) (status, error) {
 	var done status
 	if err := e.checkRoot(project.Folder, rootID); err != nil {
 		return done, err
@@ -533,7 +533,7 @@ func (e *Engine) transfer(ctx context.Context, root *os.Root, project Project, r
 	if err := e.checkRoot(project.Folder, rootID); err != nil {
 		return done, err
 	}
-	done, err = e.hub.commit(ctx, project.Name, p.ID)
+	done, err = e.hub.commit(ctx, project.Name, p.ID, more)
 	if err != nil {
 		return done, err
 	}

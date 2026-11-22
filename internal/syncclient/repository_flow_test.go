@@ -143,7 +143,7 @@ func TestDeletionDoesNotCommitIfTheRootDisappearsAfterPlanning(t *testing.T) {
 	engine := NewEngine(config, db, nil, func(*os.Root) (string, error) { return "source-folder", nil }, nil)
 	engine.hub = api{config.Hub, server.Client(), fixtureToken{}}
 	changes := []batchChange{{fileChange: fileChange{Path: "Module.bsl", Action: "delete", PreviousSHA256: strings.Repeat("b", 64)}}}
-	if _, err := engine.transfer(ctx, root, project, "source-folder", id, &state, changes); !errors.Is(err, ErrFolderNotFound) {
+	if _, err := engine.transfer(ctx, root, project, "source-folder", id, &state, changes, false); !errors.Is(err, ErrFolderNotFound) {
 		t.Fatalf("deletion must stop with a missing root error: %v", err)
 	}
 }

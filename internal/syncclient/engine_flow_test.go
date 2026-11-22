@@ -82,6 +82,15 @@ func TestWatcherSkipsUnchangedFilesAndReportsEachTransfer(t *testing.T) {
 			if planned == 0 || uploaded != planned {
 				t.Error("commit without its uploaded files")
 			}
+			// Revision 0 is the initial single file. Revisions 1 and 2 are the
+			// first and last batches of the subsequent 130-file change.
+			wantHint := ""
+			if revision == 1 {
+				wantHint = "1"
+			}
+			if got := r.URL.Query().Get("more"); got != wantHint {
+				t.Errorf("commit after revision %d: more=%q, want %q", revision, got, wantHint)
+			}
 			revision++
 			statusReply()
 		default:
