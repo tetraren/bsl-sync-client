@@ -16,6 +16,16 @@ import (
 
 type fixtureToken struct{}
 
+func TestIndexBudgetStatusKeepsAcceptedRevision(t *testing.T) {
+	for _, state := range []string{"waiting_memory", "insufficient_memory", "metrics_unavailable", "index_interrupted", "evicted"} {
+		s := status{Revision: 2, IndexedRevision: 1, IndexState: state}
+		p := progressFrom(s)
+		if !needsIndexStatus(s) || p.Message == "Синхронизировано" || p.Revision != 2 || p.IndexState != state {
+			t.Errorf("unexpected client status for %q: %+v", state, p)
+		}
+	}
+}
+
 func (fixtureToken) Access(context.Context) (string, error) { return "fixture", nil }
 func (fixtureToken) Invalidate(string)                      {}
 

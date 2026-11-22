@@ -360,7 +360,11 @@ func (e *Engine) observeStatus(ctx context.Context, id string, cache *scanState,
 }
 
 func needsIndexStatus(remote status) bool {
-	return remote.IndexState == "pending" || remote.IndexState == "error" || remote.IndexState == "unknown"
+	switch remote.IndexState {
+	case "pending", "error", "unknown", "waiting_memory", "metrics_unavailable", "insufficient_memory", "index_interrupted", "evicted":
+		return true
+	}
+	return false
 }
 
 func (e *Engine) pollIndex(ctx context.Context, project Project, cache *scanState, progress Progress) (Progress, error) {
@@ -392,6 +396,16 @@ func progressFrom(remote status) Progress {
 		message = "Файлы отправлены, индекс обновляется"
 	case "error":
 		message = "Файлы отправлены, ошибка индексации"
+	case "waiting_memory":
+		message = "Файлы отправлены, индекс ожидает свободной памяти"
+	case "insufficient_memory":
+		message = "Файлы отправлены, оценка памяти для индекса превышает бюджет анализатора"
+	case "metrics_unavailable":
+		message = "Файлы отправлены, Hub ожидает показатели памяти анализатора"
+	case "index_interrupted":
+		message = "Анализатор перезапустился во время индексации. Повтор при новой ревизии или увеличении бюджета"
+	case "evicted":
+		message = "Файлы отправлены, индекс выгружен до следующего запроса анализа"
 	}
 	return Progress{Message: message, Revision: remote.Revision, IndexState: remote.IndexState, IndexedAt: remote.IndexedAt}
 }
