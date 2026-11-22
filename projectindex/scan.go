@@ -1,0 +1,161 @@
+package projectindex
+
+import (
+	"context"
+	"fmt"
+	"io/fs"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+// Outstanding jobs keep their parent open after the walker leaves it. The
+// bounded jobs queue limits the number of these handles in addition to the
+// directories on the walker's current branch.
+type scanDirectory struct {
+	root *os.Root
+	refs atomic.Int32
+}
+
+func (d *scanDirectory) release() {
+	if d.refs.Add(-1) == 0 {
+		d.root.Close()
+	}
+}
+
+func scanFiles(ctx context.Context, root *os.Root, watch *scanWatch, exclude func(string) bool, workers int, record func(string, File) error) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	type job struct {
+		dir  *scanDirectory
+		name string
+		leaf string
+		info fs.FileInfo
+	}
+	type observation struct {
+		name string
+		file File
+	}
+	jobs := make(chan job, workers*2)
+	results := make(chan observation, workers*2)
+	var group sync.WaitGroup
+	group.Go(func() {
+		defer close(jobs)
+		folded := make(map[string]string)
+		var walk func(*scanDirectory, string, fs.FileInfo) error
+		walk = func(dir *scanDirectory, prefix string, listed fs.FileInfo) error {
+			defer dir.release()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := watch.addDirectory(prefix); err != nil {
+				return err
+			}
+			entries, err := readScanDirectory(dir.root, listed)
+			if err != nil {
+				return fmt.Errorf("каталог %q: %w", prefix, err)
+			}
+			for _, entry := range entries {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				name := prefix + entry.Name()
+				if exclude(name) {
+					continue
+				}
+				key := strings.ToUpper(name)
+				if other, ok := folded[key]; ok {
+					return fmt.Errorf("совпадение имён %s и %s", name, other)
+				}
+				folded[key] = name
+				info, err := entry.Info()
+				if err != nil {
+					return err
+				}
+				if isLink(info) {
+					return fmt.Errorf("ссылка в проекте: %s", name)
+				}
+				if info.IsDir() {
+					subroot, err := dir.root.OpenRoot(entry.Name())
+					if err != nil {
+						return fmt.Errorf("%s: %w", name, err)
+					}
+					sub := &scanDirectory{root: subroot}
+					sub.refs.Store(1)
+					if err := walk(sub, name+"/", info); err != nil {
+						return err
+					}
+					continue
+				}
+				if !info.Mode().IsRegular() {
+					return fmt.Errorf("ожидался обычный файл: %s", name)
+				}
+				dir.refs.Add(1)
+				select {
+				case jobs <- job{dir, name, entry.Name(), info}:
+				case <-ctx.Done():
+					dir.release()
+					return ctx.Err()
+				}
+			}
+			return nil
+		}
+		top := &scanDirectory{root: root}
+		top.refs.Store(2) // One borrowed reference stays with reindexOnce.
+		if err := walk(top, "", nil); err != nil {
+			cancel(err)
+		}
+	})
+	for range workers {
+		group.Go(func() {
+			buffer := make([]byte, 256<<10)
+			for next := range jobs {
+				if ctx.Err() != nil {
+					next.dir.release()
+					continue
+				}
+				file, err := readFile(ctx, next.dir.root, next.leaf, next.info, buffer)
+				next.dir.release()
+				if err != nil {
+					cancel(fmt.Errorf("%s: %w", next.name, err))
+					continue
+				}
+				select {
+				case results <- observation{next.name, file}:
+				case <-ctx.Done():
+				}
+			}
+		})
+	}
+	go func() {
+		group.Wait()
+		close(results)
+	}()
+	for result := range results {
+		if ctx.Err() == nil {
+			if err := record(result.name, result.file); err != nil {
+				cancel(err)
+			}
+		}
+	}
+	return context.Cause(ctx)
+}
+
+func readScanDirectory(dir *os.Root, listed fs.FileInfo) ([]os.DirEntry, error) {
+	f, err := dir.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if listed != nil {
+		opened, err := f.Stat()
+		if err != nil {
+			return nil, err
+		}
+		if !opened.IsDir() || isLink(opened) || !os.SameFile(listed, opened) {
+			return nil, errProjectChanged
+		}
+	}
+	return f.ReadDir(-1)
+}

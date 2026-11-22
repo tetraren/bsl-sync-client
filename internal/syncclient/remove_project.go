@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-var ErrRemovalConflict = errors.New("состояние репозитория на BSL Hub изменилось. Нажмите «Убрать» ещё раз для подтверждения")
+var ErrRemovalConflict = errors.New("BSL Hub не подтвердил удаление")
 
 // PrepareRemoval records the remote version selected by the user. A retry
 // uses that same version even if the name has been reused on the Hub.
@@ -37,7 +37,7 @@ func PrepareRemoval(ctx context.Context, config Config, auth *OAuth, db *Databas
 		}
 	}
 	hub := api{config.Hub, newHTTP(55 * time.Second), auth}
-	remote, err := hub.projectStatus(ctx, project.Name, false)
+	remote, err := hub.removalStatus(ctx, project.Name)
 	if hasCode(err, http.StatusNotFound) {
 		// Send the absence check to the new API as well. An older Hub or an
 		// unmanaged workspace must not be mistaken for a completed deletion.
@@ -102,7 +102,11 @@ func RemoveProject(ctx context.Context, config Config, auth *OAuth, db *Database
 		}
 		return err
 	}
-	return db.forget(ctx, bindingID(config, project))
+	return db.ForgetProject(ctx, config, project)
+}
+
+func (a api) removalStatus(ctx context.Context, name string) (status, error) {
+	return a.getStatus(ctx, name, false, url.Values{"project": {name}, "intent": {"remove"}})
 }
 
 func (a api) removeProject(ctx context.Context, name string, removal Removal) error {

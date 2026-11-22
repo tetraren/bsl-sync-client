@@ -35,10 +35,18 @@ func TestScanOnlyPublishesSupportedFilesAndRejectsPartialResults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Truncate(fileLimit(oversized) + 1); err != nil {
+	limit := fileLimit(oversized)
+	if err := f.Truncate(limit); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	files, _, err = scanFolder(ctx, root)
+	if err != nil || files["RegularModule.bsl"].Size != limit {
+		t.Fatalf("file at the BSL limit was not accepted: %v", err)
+	}
+	if err := os.Truncate(oversized, limit+1); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := scanFolder(ctx, root); err == nil || !strings.Contains(err.Error(), "RegularModule.bsl") {

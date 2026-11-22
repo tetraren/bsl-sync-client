@@ -10,11 +10,9 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
-
-	"github.com/fsnotify/fsnotify"
+	"time"
 )
 
 type File struct {
@@ -25,24 +23,14 @@ type File struct {
 }
 
 type Stats struct {
-	Files   int   `json:"files"`
-	Bytes   int64 `json:"bytes_read"`
-	Updated int   `json:"updated"`
-	Removed int   `json:"removed"`
-}
-
-func reserved(name, folder, dbPath string) bool {
-	top, _, _ := strings.Cut(name, "/")
-	if strings.EqualFold(top, ".deleted") || strings.EqualFold(top, ".git") || strings.EqualFold(top, "bsl-sync-data") {
-		return true
-	}
-	abs := filepath.Join(folder, filepath.FromSlash(name))
-	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
-		if strings.EqualFold(abs, dbPath+suffix) {
-			return true
-		}
-	}
-	return strings.HasPrefix(strings.ToLower(path.Base(name)), ".bslunpack-tmp-")
+	Files     int   `json:"files"`
+	Bytes     int64 `json:"bytes_read"`
+	Updated   int   `json:"updated"`
+	Removed   int   `json:"removed"`
+	Workers   int   `json:"workers"`
+	Attempts  int   `json:"attempts"`
+	ScanMS    int64 `json:"scan_ms"`
+	PublishMS int64 `json:"publish_ms"`
 }
 
 func readFile(ctx context.Context, root *os.Root, name string, before fs.FileInfo, buffer []byte) (File, error) {
@@ -109,18 +97,34 @@ func Observe(ctx context.Context, root *os.Root, name string, buffer []byte) (Fi
 // Reindex publishes only a complete scan. The generation check also fences an
 // older invocation that was interrupted while another process restarted the scan.
 func Reindex(ctx context.Context, db *sql.DB, folder, dbPath string) (Stats, error) {
+	return ReindexWithWorkers(ctx, db, folder, dbPath, 1)
+}
+
+// ReindexWithWorkers bounds concurrent reads. A single writer publishes the index.
+func ReindexWithWorkers(ctx context.Context, db *sql.DB, folder, dbPath string, workers int) (Stats, error) {
+	if workers < 1 {
+		return Stats{}, errors.New("требуется хотя бы один обработчик индекса")
+	}
 	release, err := Guard(ctx, db, true)
 	if err != nil {
 		return Stats{}, err
 	}
 	defer release()
-	return ReindexLocked(ctx, db, folder, dbPath)
+	return reindexLocked(ctx, db, folder, dbPath, workers)
 }
 
 // ReindexLocked runs inside an existing exclusive Guard.
 func ReindexLocked(ctx context.Context, db *sql.DB, folder, dbPath string) (Stats, error) {
+	return reindexLocked(ctx, db, folder, dbPath, 1)
+}
+
+func reindexLocked(ctx context.Context, db *sql.DB, folder, dbPath string, workers int) (Stats, error) {
+	var scanMS, publishMS int64
 	for attempt := 1; ; attempt++ {
-		stats, err := reindexOnce(ctx, db, folder, dbPath)
+		stats, err := reindexOnce(ctx, db, folder, dbPath, workers)
+		scanMS += stats.ScanMS
+		publishMS += stats.PublishMS
+		stats.Attempts, stats.ScanMS, stats.PublishMS = attempt, scanMS, publishMS
 		if !errors.Is(err, errProjectChanged) || attempt >= 3 {
 			return stats, err
 		}
@@ -129,9 +133,9 @@ func ReindexLocked(ctx context.Context, db *sql.DB, folder, dbPath string) (Stat
 
 var errProjectChanged = errors.New("проект изменился во время пересчёта")
 
-func reindexOnce(ctx context.Context, db *sql.DB, folder, dbPath string) (Stats, error) {
-	var stats Stats
-	folder, err := filepath.Abs(folder)
+func reindexOnce(ctx context.Context, db *sql.DB, folder, dbPath string, workers int) (stats Stats, err error) {
+	stats.Workers = workers
+	folder, err = filepath.Abs(folder)
 	if err != nil {
 		return stats, err
 	}
@@ -162,33 +166,17 @@ func reindexOnce(ctx context.Context, db *sql.DB, folder, dbPath string) (Stats,
 		return stats, err
 	}
 
-	watcher, err := fsnotify.NewWatcher()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	exclude := scanExclusions(folder, dbPath)
+	watch, err := newScanWatch(ctx, cancel, root, folder, id, exclude)
 	if err != nil {
 		return stats, err
 	}
-	defer watcher.Close()
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case event, ok := <-watcher.Events:
-				if !ok {
-					return
-				}
-				name, err := filepath.Rel(folder, event.Name)
-				if err != nil || !reserved(filepath.ToSlash(name), folder, dbPath) {
-					cancel(fmt.Errorf("%w: %s", errProjectChanged, event.Name))
-					return
-				}
-			case err, ok := <-watcher.Errors:
-				if ok {
-					cancel(fmt.Errorf("потеря наблюдения за проектом: %w", err))
-				}
-				return
-			}
+	defer func() {
+		watch.close()
+		if cause := context.Cause(ctx); err != nil && cause != nil && !errors.Is(err, cause) {
+			err = errors.Join(cause, err)
 		}
 	}()
 	conn, err := db.Conn(ctx)
@@ -203,70 +191,42 @@ func reindexOnce(ctx context.Context, db *sql.DB, folder, dbPath string) (Stats,
 		return stats, err
 	}
 	defer conn.ExecContext(context.Background(), "DROP TABLE IF EXISTS temp.scan_files")
-	stmt, err := conn.PrepareContext(ctx, "INSERT INTO temp.scan_files VALUES (?,?,?,?,?)")
-	if err != nil {
-		return stats, err
-	}
-	defer stmt.Close()
-	buffer := make([]byte, 256*1024)
-	folded := map[string]string{}
-	err = fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if name == "." {
-			return watcher.AddWith(folder, fsnotify.WithBufferSize(64<<10))
-		}
-		if reserved(name, folder, dbPath) {
-			if entry.IsDir() {
-				return fs.SkipDir
-			}
+	scanStart := time.Now()
+	const batchSize = 128
+	const columns = 5
+	var args = make([]any, 0, batchSize*columns)
+	flush := func() error {
+		if len(args) == 0 {
 			return nil
 		}
-		key := strings.ToUpper(name)
-		if other, ok := folded[key]; ok {
-			return fmt.Errorf("совпадение имён %s и %s", name, other)
-		}
-		folded[key] = name
-		info, err := root.Lstat(name)
-		if err != nil {
-			return err
-		}
-		if isLink(info) {
-			return fmt.Errorf("ссылка в проекте: %s", name)
-		}
-		if info.IsDir() {
-			return watcher.AddWith(filepath.Join(folder, filepath.FromSlash(name)), fsnotify.WithBufferSize(64<<10))
-		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("неподдерживаемый тип файла: %s", name)
-		}
-		file, err := readFile(ctx, root, name, info, buffer)
-		if err != nil {
-			return err
-		}
-		if _, err = stmt.ExecContext(ctx, name, file.Size, file.MtimeNS, file.SHA256, file.Stamp); err != nil {
-			return err
-		}
+		values := strings.TrimSuffix(strings.Repeat("(?,?,?,?,?),", len(args)/columns), ",")
+		_, err := conn.ExecContext(ctx, "INSERT INTO temp.scan_files VALUES "+values, args...)
+		args = args[:0]
+		return err
+	}
+	err = scanFiles(ctx, root, watch, exclude, workers, func(name string, f File) error {
+		args = append(args, name, f.Size, f.MtimeNS, f.SHA256, f.Stamp)
 		stats.Files++
-		stats.Bytes += file.Size
+		stats.Bytes += f.Size
+		if len(args) == cap(args) {
+			return flush()
+		}
 		return nil
 	})
+	if err == nil {
+		err = flush()
+	}
+	stats.ScanMS = time.Since(scanStart).Milliseconds()
 	if cause := context.Cause(ctx); cause != nil {
 		return stats, cause
 	}
 	if err != nil {
 		return stats, err
 	}
-	current, err := os.Lstat(folder)
-	if err != nil {
+	publishStart := time.Now()
+	defer func() { stats.PublishMS = time.Since(publishStart).Milliseconds() }()
+	if err = confirmScanRoot(folder, id); err != nil {
 		return stats, err
-	}
-	if isLink(current) || !os.SameFile(dir, current) {
-		return stats, errors.New("каталог проекта был заменён")
 	}
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
@@ -299,9 +259,43 @@ func reindexOnce(ctx context.Context, db *sql.DB, folder, dbPath string) (Stats,
 	if err != nil {
 		return stats, err
 	}
+	if err = watch.check(); err != nil {
+		return stats, err
+	}
 	if err = tx.Commit(); err != nil {
 		return stats, err
 	}
+	if err = watch.check(); err != nil {
+		// A notification delivered during commit must also invalidate the generation.
+		_, invalidateErr := conn.ExecContext(context.WithoutCancel(ctx),
+			"UPDATE local_project SET complete=0 WHERE root_id=? AND generation=?", id, generation)
+		return stats, errors.Join(err, invalidateErr)
+	}
 	stats.Updated, stats.Removed = int(updated), int(removed)
 	return stats, nil
+}
+
+// Windows subtree notifications describe children. Check the directory at the
+// configured path against the identity captured from the original root handle.
+func confirmScanRoot(folder, id string) error {
+	info, err := os.Lstat(folder)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || isLink(info) {
+		return fmt.Errorf("%w: каталог проекта был заменён", errProjectChanged)
+	}
+	root, err := os.OpenRoot(folder)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	current, err := FolderID(root)
+	if err != nil {
+		return err
+	}
+	if current != id {
+		return fmt.Errorf("%w: каталог проекта был заменён", errProjectChanged)
+	}
+	return nil
 }

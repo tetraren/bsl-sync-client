@@ -1,13 +1,50 @@
 package main
 
 import (
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestConversionFailureLog(t *testing.T) {
+	dir := t.TempDir()
+	logFile, err := openErrorLog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := application{errors: slog.New(slog.NewTextHandler(logFile, nil))}
+	op := conversion{
+		kind:      "unpack",
+		container: filepath.Join(dir, "Моя конфигурация.cf"),
+		folder:    filepath.Join(dir, "Новый проект"),
+	}
+	stderr := "Ошибка чтения формы\n" + strings.Repeat("x", 5000) + "\nexit status 3"
+	failure := &conversionProcessError{cause: errors.New("exit status 3"), stderr: []byte(stderr)}
+	a.logConversionError(&op, failure)
+	data, err := os.ReadFile(filepath.Join(dir, errorLogName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := string(data)
+	for _, field := range []string{
+		"level=ERROR", "operation=unpack", "source=" + strconv.Quote(op.container),
+		"target=" + strconv.Quote(op.folder), "error=" + strconv.Quote("exit status 3"),
+		"stderr=" + strconv.Quote(stderr),
+	} {
+		if !strings.Contains(log, field) {
+			t.Fatalf("missing log field %.120q", field)
+		}
+	}
+	timestamp := strings.TrimPrefix(strings.Fields(log)[0], "time=")
+	if _, err := time.Parse(time.RFC3339Nano, timestamp); err != nil {
+		t.Fatalf("invalid timestamp %q: %v", timestamp, err)
+	}
+}
 
 func TestErrorLogRetainsTwoDailyArchives(t *testing.T) {
 	dir := t.TempDir()

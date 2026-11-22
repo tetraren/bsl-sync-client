@@ -7,24 +7,57 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"sync"
 
 	"bsl-sync-client/projectindex"
 )
 
-type Database struct{ db *sql.DB }
+type Database struct {
+	db       *sql.DB
+	exchange sync.RWMutex
+}
+
+// PauseExchange drains active exchanges while directory watchers continue collecting events.
+func (d *Database) PauseExchange() func() {
+	d.exchange.Lock()
+	return d.exchange.Unlock
+}
+
+func (d *Database) exchangeGuard(ctx context.Context) (func(), error) {
+	d.exchange.RLock()
+	release, err := projectindex.Guard(ctx, d.db, false)
+	if err != nil {
+		d.exchange.RUnlock()
+		return nil, err
+	}
+	return func() { release(); d.exchange.RUnlock() }, nil
+}
+
+func (d *Database) CheckResume(ctx context.Context) error {
+	release, err := projectindex.Guard(ctx, d.db, false)
+	if err == nil {
+		release()
+	}
+	return err
+}
 
 func OpenDatabase(name string) (*Database, error) {
 	store, err := projectindex.Open(name)
 	if err != nil {
 		return nil, err
 	}
-	return &Database{store}, nil
+	return &Database{db: store}, nil
 }
 
 func (d *Database) Close() error { return d.db.Close() }
 
 func bindingID(c Config, p Project) string {
-	bytes, _ := json.Marshal([]string{c.Hub, c.Issuer, c.ClientID, p.Name})
+	parts := []string{c.Hub, c.Issuer, c.ClientID, p.Name}
+	// Keep the original key for settings saved before registration IDs existed.
+	if p.Registration != "" {
+		parts = append(parts, p.Registration)
+	}
+	bytes, _ := json.Marshal(parts)
 	checksum := sha256.Sum256(bytes)
 	return hex.EncodeToString(checksum[:])
 }
@@ -100,6 +133,10 @@ FROM binding LEFT JOIN sync_status ON sync_status.binding = binding.id WHERE id 
 		saved = status{Revision: revision, IndexedAt: saved.IndexedAt}
 	}
 	return progressFrom(saved), nil
+}
+
+func (d *Database) ForgetProject(ctx context.Context, c Config, p Project) error {
+	return d.forget(ctx, bindingID(c, p))
 }
 
 func (d *Database) forget(ctx context.Context, id string) error {

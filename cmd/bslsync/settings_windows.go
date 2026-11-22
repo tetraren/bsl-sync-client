@@ -15,6 +15,8 @@ func (a *application) openSettings() {
 	var dialog *walk.Dialog
 	var interval *walk.NumberEdit
 	var startup *walk.CheckBox
+	var edtCLI, edtTemp *walk.LineEdit
+	var cache *walk.CheckBox
 	var ok, cancel *walk.PushButton
 
 	previousSeconds := int(a.config.CheckInterval() / time.Second)
@@ -39,10 +41,18 @@ func (a *application) openSettings() {
 					d.LineEdit{ReadOnly: true, Text: a.dir, ToolTipText: a.dir},
 				}},
 			}},
+			d.GroupBox{Title: "Импорт CF/CFE", Layout: d.VBox{Spacing: 8}, Children: []d.Widget{
+				d.CheckBox{AssignTo: &cache, Text: "Использовать локальный индекс при распаковке", Checked: !a.config.DisableUnpackCache,
+					ToolTipText: "Использовать сохранённые хеши при импорте CF/CFE. При выключенной настройке распаковщик пересчитывает хеши по файлам."},
+				d.Label{Text: "Путь к 1cedtcli.exe"},
+				edtCLIField(func() walk.Form { return dialog }, &edtCLI, a.config.EDTCLI),
+				d.Label{Text: "Расположение временных файлов EDT"},
+				edtDirectoryField(func() walk.Form { return dialog }, &edtTemp, a.config.EDTTempDir, edtTempHint, "%TEMP% (по умолчанию)"),
+			}},
 			d.Composite{Layout: d.HBox{MarginsZero: true}, Children: []d.Widget{
 				d.HSpacer{},
-				d.PushButton{AssignTo: &ok, Text: "ОК", MinSize: d.Size{Width: 90}, OnClicked: func() {
-					err := a.applySettings(int(interval.Value()), startup.Checked(), starts)
+				d.PushButton{AssignTo: &ok, Text: "ОК", ToolTipText: "Сохранить настройки и применить их к работе клиента.", MinSize: d.Size{Width: 90}, OnClicked: func() {
+					err := a.applySettings(int(interval.Value()), startup.Checked(), starts, edtCLI.Text(), edtTemp.Text(), cache.Checked())
 					if err != nil {
 						a.errors.Error("Не удалось применить настройки", "error", err)
 						a.recordEvent(time.Now(), "Ошибка настроек: "+err.Error())
@@ -51,7 +61,7 @@ func (a *application) openSettings() {
 					}
 					dialog.Accept()
 				}},
-				d.PushButton{AssignTo: &cancel, Text: "Отмена", MinSize: d.Size{Width: 90}, OnClicked: func() { dialog.Cancel() }},
+				d.PushButton{AssignTo: &cancel, Text: "Отмена", ToolTipText: "Закрыть окно без сохранения изменений.", MinSize: d.Size{Width: 90}, OnClicked: func() { dialog.Cancel() }},
 			}},
 		},
 	}
@@ -60,20 +70,37 @@ func (a *application) openSettings() {
 	}
 }
 
-func (a *application) applySettings(seconds int, startup, previousStartup bool) error {
+func (a *application) applySettings(seconds int, startup, previousStartup bool, edtCLI, edtTemp string, cache bool) error {
 	if seconds < 1 || seconds > syncclient.MaxCheckSeconds {
 		return errors.New("укажите интервал от 1 до 3600 секунд")
+	}
+	edtCLI = strings.TrimSpace(edtCLI)
+	if edtCLI != "" && edtCLI != a.config.EDTCLI {
+		var err error
+		if edtCLI, err = validateEDTCLI(edtCLI); err != nil {
+			return err
+		}
+	}
+	edtTemp = normalizeEDTTempDir(edtTemp)
+	if edtTemp != "" && edtTemp != a.config.EDTTempDir {
+		if _, err := resolveEDTTempDir(edtTemp); err != nil {
+			return err
+		}
 	}
 	if startup != previousStartup {
 		if err := setStartup(a.exe, startup); err != nil {
 			return err
 		}
 	}
-	if time.Duration(seconds)*time.Second == a.config.CheckInterval() {
+	intervalChanged := time.Duration(seconds)*time.Second != a.config.CheckInterval()
+	if !intervalChanged && edtCLI == a.config.EDTCLI && edtTemp == a.config.EDTTempDir && cache == !a.config.DisableUnpackCache {
 		return nil
 	}
 	next := a.config
 	next.CheckSeconds = seconds
+	next.EDTCLI = edtCLI
+	next.EDTTempDir = edtTemp
+	next.DisableUnpackCache = !cache
 	if err := saveConfig(a.dir, next); err != nil {
 		if startup != previousStartup {
 			err = errors.Join(err, setStartup(a.exe, previousStartup))
@@ -81,13 +108,17 @@ func (a *application) applySettings(seconds int, startup, previousStartup bool) 
 		return err
 	}
 	a.config = next
-	a.restartWorkers()
+	if intervalChanged {
+		a.restartWorkers()
+	}
 	return nil
 }
 
 func (a *application) updatePauseButton() {
 	label := "Пауза"
-	if a.config.Paused {
+	a.pause.SetToolTipText("Приостановить синхронизацию всех репозиториев до ручного возобновления, в том числе после перезапуска.")
+	if a.config.Paused || (a.config.Import != nil && a.conversion == nil) {
+		a.pause.SetToolTipText("Возобновить обмен всех репозиториев и проверить накопившиеся изменения.")
 		label = "Продолжить"
 	}
 	_ = a.pause.SetText(label)
@@ -95,7 +126,16 @@ func (a *application) updatePauseButton() {
 
 func (a *application) togglePause() {
 	next := a.config
-	next.Paused = !next.Paused
+	if next.Import != nil && a.conversion == nil {
+		if err := a.db.CheckResume(a.ctx); err != nil {
+			a.showError(errors.Join(err, errors.New("Для восстановления выберите «Добавить CF/CFE...» и повторите распаковку исходного файла.")))
+			return
+		}
+		next.Import = nil
+		next.Paused = false
+	} else {
+		next.Paused = !next.Paused
+	}
 	if err := saveConfig(a.dir, next); err != nil {
 		a.showError(err)
 		return

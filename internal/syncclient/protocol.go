@@ -18,8 +18,10 @@ const (
 	DefaultCheckSeconds = 10
 	MaxCheckSeconds     = 3600
 
-	maxChanges   = 128
-	maxPlanBytes = 128 << 20
+	maxChanges     = 128
+	maxPlanBytes   = 128 << 20
+	maxModuleBytes = 20_433_526 // Twice the largest BSL module in Enterprise 2.6.2.76 EDT.
+	maxXMLBytes    = 87_789_534 // Twice the largest XML file in the Enterprise 2.6.2.76 XML export.
 )
 
 var projectName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
@@ -30,11 +32,21 @@ var deviceName = regexp.MustCompile(`^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹�
 type Config struct {
 	Hub string `json:"hub"`
 	// The public OAuth parameters are cached to restore a session across restarts.
-	Issuer       string    `json:"issuer,omitempty"`
-	ClientID     string    `json:"clientId,omitempty"`
-	Projects     []Project `json:"projects"`
-	CheckSeconds int       `json:"checkSeconds,omitempty"`
-	Paused       bool      `json:"paused,omitempty"`
+	Issuer             string          `json:"issuer,omitempty"`
+	ClientID           string          `json:"clientId,omitempty"`
+	Projects           []Project       `json:"projects"`
+	CheckSeconds       int             `json:"checkSeconds,omitempty"`
+	EDTCLI             string          `json:"edtCli,omitempty"`
+	EDTTempDir         string          `json:"edtTempDir,omitempty"`
+	DisableUnpackCache bool            `json:"disableUnpackCache,omitempty"`
+	Import             *ImportLocation `json:"import,omitempty"`
+	Paused             bool            `json:"paused,omitempty"`
+}
+
+type ImportLocation struct {
+	Source   string `json:"source"`
+	Folder   string `json:"folder"`
+	FolderID string `json:"folderId"`
 }
 
 func (c Config) CheckInterval() time.Duration {
@@ -45,10 +57,11 @@ func (c Config) CheckInterval() time.Duration {
 }
 
 type Project struct {
-	Name     string   `json:"name"`
-	Folder   string   `json:"folder"`
-	FolderID string   `json:"folderId,omitempty"`
-	Removal  *Removal `json:"removal,omitempty"`
+	Registration string   `json:"registration,omitempty"`
+	Name         string   `json:"name"`
+	Folder       string   `json:"folder"`
+	FolderID     string   `json:"folderId,omitempty"`
+	Removal      *Removal `json:"removal,omitempty"`
 }
 
 type Removal struct {
@@ -129,13 +142,13 @@ func fileLimit(name string) int64 {
 	}
 	switch extension {
 	case ".bsl":
-		return 2 << 20
+		return maxModuleBytes
 	case ".xml":
 		switch base {
 		case "secrets.xml", "credentials.xml", "passwords.xml":
 			return 0
 		}
-		return 16 << 20
+		return maxXMLBytes
 	default:
 		return 0
 	}

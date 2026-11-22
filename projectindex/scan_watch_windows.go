@@ -1,0 +1,198 @@
+package projectindex
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+
+	"golang.org/x/sys/windows"
+)
+
+type recursiveScanWatch struct {
+	operation windows.Overlapped
+	buffer    [64 << 10]byte // Immediately after the aligned OVERLAPPED.
+	pin       runtime.Pinner
+
+	folder, ready, stop windows.Handle
+	mu                  sync.Mutex
+	pending             bool
+	done                chan struct{}
+	ctx                 context.Context
+	cancel              context.CancelCauseFunc
+	root                *os.Root
+	exclude             func(string) bool
+}
+
+func newScanWatch(ctx context.Context, cancel context.CancelCauseFunc, root *os.Root, folder, rootID string, exclude func(string) bool) (*scanWatch, error) {
+	native := folder
+	if !strings.HasPrefix(native, `\\?\`) && !strings.HasPrefix(native, `\\.\`) {
+		if tail, unc := strings.CutPrefix(native, `\\`); unc {
+			native = `\\?\UNC\` + tail
+		} else {
+			native = `\\?\` + native
+		}
+	}
+	name, err := windows.UTF16PtrFromString(native)
+	if err != nil {
+		return nil, err
+	}
+	handle, err := windows.CreateFile(name, windows.FILE_LIST_DIRECTORY,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_OVERLAPPED, 0)
+	if err != nil {
+		return nil, err
+	}
+	w := &recursiveScanWatch{folder: handle, done: make(chan struct{}), ctx: ctx, cancel: cancel, root: root, exclude: exclude}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		w.closeHandles()
+		return nil, err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || windowsFolderID(info) != rootID {
+		w.closeHandles()
+		return nil, errProjectChanged
+	}
+	w.ready, err = windows.CreateEvent(nil, 1, 0, nil)
+	if err == nil {
+		w.stop, err = windows.CreateEvent(nil, 1, 0, nil)
+	}
+	if err != nil {
+		w.closeHandles()
+		return nil, err
+	}
+	w.pin.Pin(&w.operation)
+	w.pin.Pin(&w.buffer[0])
+	if err := w.arm(); err != nil {
+		w.pin.Unpin()
+		w.closeHandles()
+		return nil, err
+	}
+	go w.wait()
+	return &scanWatch{drain: w.check, close: w.close}, nil
+}
+
+func (w *recursiveScanWatch) arm() error {
+	const mask = windows.FILE_NOTIFY_CHANGE_FILE_NAME | windows.FILE_NOTIFY_CHANGE_DIR_NAME |
+		windows.FILE_NOTIFY_CHANGE_ATTRIBUTES | windows.FILE_NOTIFY_CHANGE_SIZE |
+		windows.FILE_NOTIFY_CHANGE_LAST_WRITE | windows.FILE_NOTIFY_CHANGE_CREATION
+	w.operation = windows.Overlapped{HEvent: w.ready}
+	if err := windows.ResetEvent(w.ready); err != nil {
+		return err
+	}
+	err := windows.ReadDirectoryChanges(w.folder, &w.buffer[0], uint32(len(w.buffer)), true, mask, nil, &w.operation, 0)
+	if err != nil && !errors.Is(err, windows.ERROR_IO_PENDING) {
+		return err
+	}
+	w.pending = true
+	return nil
+}
+
+func (w *recursiveScanWatch) wait() {
+	defer close(w.done)
+	handles := []windows.Handle{w.stop, w.ready}
+	for {
+		result, err := windows.WaitForMultipleObjects(handles, false, windows.INFINITE)
+		if err != nil {
+			w.cancel(fmt.Errorf("потеря наблюдения за проектом: %w", err))
+			return
+		}
+		if result == windows.WAIT_OBJECT_0 || w.check() != nil {
+			return
+		}
+	}
+}
+
+// The waiting goroutine and the publication check share the same request.
+// Only its owner under mu may process a completion and arm the next read.
+func (w *recursiveScanWatch) check() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for w.ctx.Err() == nil && w.pending {
+		var count uint32
+		err := windows.GetOverlappedResult(w.folder, &w.operation, &count, false)
+		if errors.Is(err, windows.ERROR_IO_INCOMPLETE) {
+			break
+		}
+		w.pending = false
+		switch {
+		case errors.Is(err, windows.ERROR_NOTIFY_ENUM_DIR) || err == nil && count == 0:
+			w.cancel(fmt.Errorf("%w: переполнен буфер наблюдения", errProjectChanged))
+		case err != nil:
+			w.cancel(fmt.Errorf("потеря наблюдения за проектом: %w", err))
+		case count > uint32(len(w.buffer)):
+			w.cancel(errors.New("повреждено уведомление Windows"))
+		default:
+			err := scanNotifications(w.buffer[:count], func(name string, action uint32) error {
+				return changedDuringScan(w.root, name, action == windows.FILE_ACTION_MODIFIED, w.exclude)
+			})
+			if err == nil {
+				err = w.arm()
+			}
+			if err != nil {
+				w.cancel(err)
+			}
+		}
+	}
+	return context.Cause(w.ctx)
+}
+
+func (w *recursiveScanWatch) close() {
+	windows.SetEvent(w.stop)
+	<-w.done
+	if w.pending {
+		windows.CancelIoEx(w.folder, &w.operation)
+		var count uint32
+		windows.GetOverlappedResult(w.folder, &w.operation, &count, true)
+	}
+	w.pin.Unpin()
+	w.closeHandles()
+}
+
+func (w *recursiveScanWatch) closeHandles() {
+	for _, handle := range []windows.Handle{w.folder, w.ready, w.stop} {
+		if handle != 0 {
+			windows.CloseHandle(handle)
+		}
+	}
+}
+
+func scanNotifications(buf []byte, visit func(string, uint32) error) error {
+	const header = 12 // NextEntryOffset, Action, FileNameLength.
+	invalid := errors.New("повреждено уведомление Windows")
+	for {
+		if len(buf) < header {
+			return invalid
+		}
+		next, action, size := binary.LittleEndian.Uint32(buf), binary.LittleEndian.Uint32(buf[4:]), binary.LittleEndian.Uint32(buf[8:])
+		if size == 0 || size%2 != 0 || size > uint32(len(buf)-header) ||
+			next != 0 && (next < header+size || next%4 != 0 || next > uint32(len(buf)-header)) ||
+			action < windows.FILE_ACTION_ADDED || action > windows.FILE_ACTION_RENAMED_NEW_NAME {
+			return invalid
+		}
+		name := make([]uint16, size/2)
+		for i := range name {
+			name[i] = binary.LittleEndian.Uint16(buf[header+i*2:])
+			if name[i] == 0 {
+				return invalid
+			}
+		}
+		path := filepath.ToSlash(windows.UTF16ToString(name))
+		if path == "." || !fs.ValidPath(path) || !filepath.IsLocal(path) {
+			return invalid
+		}
+		if err := visit(path, action); err != nil {
+			return err
+		}
+		if next == 0 {
+			return nil
+		}
+		buf = buf[next:]
+	}
+}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"flag"
 	"fmt"
@@ -62,8 +63,9 @@ type application struct {
 	repoLocation                    *walk.Label
 	journal                         *walk.TextEdit
 	events                          []string
-	moveButton, removeButton, check *walk.PushButton
-	indexButton                     *walk.PushButton
+	addButton, actionsButton, check *walk.PushButton
+	menuHint                        *walk.Label
+	conversion                      *conversion
 }
 
 func main() {
@@ -160,7 +162,7 @@ func (a *application) createWindow(icon *walk.Icon) error {
 				d.Label{Text: "Адрес BSL Hub (OAuth)"},
 				d.LineEdit{AssignTo: &a.hub, Text: a.config.Hub, OnEditingFinished: func() { a.saveConnection(false) }},
 				d.PushButton{AssignTo: &a.sign, Text: "Войти", OnClicked: a.toggleSignIn},
-				d.PushButton{Text: "Настройки", OnClicked: a.openSettings},
+				d.PushButton{Text: "Настройки", ToolTipText: "Изменить интервал проверки и настроить запуск клиента при входе в Windows.", OnClicked: a.openSettings},
 			}},
 			d.Composite{Layout: d.HBox{MarginsZero: true}, Children: []d.Widget{
 				d.Label{AssignTo: &a.session, Text: "Вход не выполнен"},
@@ -170,12 +172,11 @@ func (a *application) createWindow(icon *walk.Icon) error {
 					d.ListBox{AssignTo: &a.list, Model: []string{}, MinSize: d.Size{Height: 84}},
 					d.Label{AssignTo: &a.repoLocation},
 					d.Composite{Layout: d.HBox{MarginsZero: true}, Children: []d.Widget{
-						d.PushButton{Text: "Добавить папку…", OnClicked: a.add},
-						d.PushButton{AssignTo: &a.moveButton, Text: "Переместить", OnClicked: a.relocate},
-						d.PushButton{AssignTo: &a.removeButton, Text: "Убрать", OnClicked: a.remove},
+						d.PushButton{AssignTo: &a.addButton, Text: "Добавить ▾", ToolTipText: "Подключить готовую папку или создать репозиторий из файла CF/CFE.", OnClicked: func() { a.buttonMenu(true) }},
+						d.PushButton{AssignTo: &a.actionsButton, Text: "Действия ▾", ToolTipText: "Сборка CF/CFE, проверка изменений, перенос и удаление выбранного репозитория.", OnClicked: func() { a.buttonMenu(false) }},
 						d.PushButton{AssignTo: &a.check, Text: "Проверить сейчас", OnClicked: a.requestCheck},
 						d.PushButton{AssignTo: &a.pause, Text: "Пауза", OnClicked: a.togglePause},
-						d.PushButton{AssignTo: &a.indexButton, Text: "Пересчитать локальный индекс", OnClicked: a.reindexSelected},
+
 						d.HSpacer{},
 					}},
 				}},
@@ -183,11 +184,13 @@ func (a *application) createWindow(icon *walk.Icon) error {
 					d.TextEdit{AssignTo: &a.journal, ReadOnly: true, VScroll: true, MinSize: d.Size{Height: 100}},
 				}},
 			}},
+			d.Label{AssignTo: &a.menuHint},
 		},
 	}
 	if err := window.Create(); err != nil {
 		return err
 	}
+	a.installContextMenu()
 	a.list.CurrentIndexChanged().Attach(a.showSelection)
 	a.list.MouseUp().Attach(func(_, _ int, _ walk.MouseButton) { a.showSelection() })
 	a.list.KeyUp().Attach(func(_ walk.Key) { a.showSelection() })
@@ -233,6 +236,10 @@ func (a *application) createTray(icon *walk.Icon) error {
 			}
 		}},
 		{"Выход", func() {
+			if a.conversion != nil {
+				a.show()
+				return
+			}
 			a.exit = true
 			if err := a.window.Close(); err != nil {
 				a.showError(err)
@@ -262,6 +269,10 @@ func (a *application) show() {
 
 func (a *application) showError(err error) {
 	a.errors.Error("Операция клиента завершилась ошибкой", "error", syncclient.ErrorForLog(err))
+	a.displayError(err)
+}
+
+func (a *application) displayError(err error) {
 	a.recordEvent(time.Now(), "Ошибка: "+err.Error())
 	walk.MsgBox(a.window, title, err.Error(), walk.MsgBoxIconError)
 }
@@ -315,8 +326,10 @@ func (a *application) saveConnection(showInvalid bool) bool {
 
 func (a *application) updateSession(message string) {
 	button := "Войти"
+	a.sign.SetToolTipText("Открыть вход в BSL Hub в браузере. Можно использовать сохранённый сеанс.")
 	if a.signed {
 		button = "Выйти"
+		a.sign.SetToolTipText("Завершить сеанс BSL Hub. Список репозиториев сохранится.")
 	}
 	if message == "" {
 		message = "Вход не выполнен"
@@ -330,8 +343,8 @@ func (a *application) updateSession(message string) {
 }
 
 func (a *application) updateConnectionControls() {
-	a.hub.SetEnabled(!a.busy && a.removing == "")
-	a.sign.SetEnabled(a.removing == "")
+	a.hub.SetEnabled(!a.busy && a.removing == "" && a.conversion == nil)
+	a.sign.SetEnabled(a.removing == "" && a.conversion == nil)
 }
 
 func (a *application) toggleSignIn() {
@@ -354,6 +367,7 @@ func (a *application) toggleSignIn() {
 	a.hub.SetEnabled(false)
 	if login {
 		_ = a.sign.SetText("Отменить вход")
+		a.sign.SetToolTipText("Прекратить ожидание авторизации. Вход можно начать снова.")
 		_ = a.session.SetText("Подключение к BSL Hub…")
 	} else {
 		_ = a.session.SetText("Завершение сеанса")
@@ -432,7 +446,7 @@ func (a *application) restartWorkers() {
 	a.generation++
 	generation := a.generation
 	a.tasks = make(map[string]*task)
-	if !a.config.Paused && a.signed && a.oauth != nil && len(a.config.Projects) > 0 {
+	if !a.config.Paused && (a.config.Import == nil || a.conversion != nil) && a.signed && a.oauth != nil && len(a.config.Projects) > 0 {
 		ctx, cancel := context.WithCancel(a.ctx)
 		a.stopWorkers = cancel
 		previous, done := a.workersDone, make(chan struct{})
@@ -518,7 +532,9 @@ func (a *application) refreshList() {
 			message = "Удаление с BSL Hub…"
 		case project.Removal != nil:
 			message = "Удаление не завершено"
-		case a.config.Paused:
+		case a.conversion != nil && project.Name == a.conversion.project:
+			message = a.conversion.stage
+		case a.config.Import != nil || a.conversion != nil || a.config.Paused:
 			message = "На паузе"
 		default:
 			if job := a.tasks[project.Name]; job != nil {
@@ -529,6 +545,10 @@ func (a *application) refreshList() {
 		}
 		rows = append(rows, project.Name+"  ·  "+message)
 		names = append(names, project.Name)
+	}
+	if a.conversion != nil && a.conversion.kind != "pack" {
+		rows = append(rows, filepath.Base(a.conversion.folder)+"  ·  "+a.conversion.stage)
+		names = append(names, "")
 	}
 	if !slices.Equal(rows, a.listRows) {
 		a.listRows, a.listNames = rows, names
@@ -557,14 +577,12 @@ func (a *application) loadProgress() {
 
 func (a *application) showSelection() {
 	index, job := a.selected()
-	canMove := index >= 0 && a.removing == "" && a.config.Projects[index].Removal == nil
-	a.indexButton.SetEnabled(canMove && a.reindexing == "")
-	a.moveButton.SetEnabled(canMove)
-	a.removeButton.SetEnabled(index >= 0 && a.signed && !a.busy && a.removing == "")
-	a.check.SetEnabled(job != nil)
-	a.check.SetToolTipText("")
+	a.actionsButton.SetEnabled(index >= 0 && a.conversion == nil)
+	a.addButton.SetEnabled(a.available() && len(a.config.Projects) < 32)
+	a.check.SetEnabled(job != nil && a.conversion == nil)
+	a.check.SetToolTipText("Проверить выбранный репозиторий вне очереди и отправить изменения (если есть) на BSL Hub.")
 	if job != nil && job.progress.DeleteCount > 0 {
-		a.check.SetToolTipText("Проверить и подтвердить ожидающее удаление файлов")
+		a.check.SetToolTipText(fmt.Sprintf("В папке отсутствуют файлы (%d). Проверить изменения и решить, удалять ли их с BSL Hub.", job.progress.DeleteCount))
 	}
 	if index < 0 {
 		_ = a.repoLocation.SetText("")
@@ -601,6 +619,10 @@ func (a *application) add() {
 	if folder == "" {
 		return
 	}
+	a.addFolder(folder)
+}
+
+func (a *application) addFolder(folder string) {
 	folder = filepath.Clean(folder)
 	if a.folderUsed(folder, "") {
 		a.showError(errors.New("эта папка уже добавлена"))
@@ -613,12 +635,13 @@ func (a *application) add() {
 		AssignTo: &dialog, Title: "Новый репозиторий", Icon: a.window.Icon(), MinSize: d.Size{Width: 425},
 		Layout: d.VBox{}, DefaultButton: &accept, CancelButton: &cancel,
 		Children: []d.Widget{
+			d.Label{Text: folder, ToolTipText: folder},
 			d.Label{Text: "Имя проекта на Hub"},
 			d.LineEdit{AssignTo: &name, Text: strings.ToLower(filepath.Base(folder))},
 			d.Composite{Layout: d.HBox{MarginsZero: true}, Children: []d.Widget{
 				d.HSpacer{},
-				d.PushButton{AssignTo: &accept, Text: "Добавить", OnClicked: func() {
-					project := syncclient.Project{Name: strings.TrimSpace(name.Text()), Folder: folder}
+				d.PushButton{AssignTo: &accept, Text: "Добавить", ToolTipText: "Подключить эту папку к синхронизации под указанным именем на BSL Hub.", OnClicked: func() {
+					project := syncclient.Project{Name: strings.TrimSpace(name.Text()), Folder: folder, Registration: rand.Text()}
 					if err := syncclient.ValidateProject(project); err != nil {
 						walk.MsgBox(dialog, title, err.Error(), walk.MsgBoxIconWarning)
 						return
@@ -639,7 +662,7 @@ func (a *application) add() {
 					a.config = next
 					dialog.Accept()
 				}},
-				d.PushButton{AssignTo: &cancel, Text: "Отмена", OnClicked: func() { dialog.Cancel() }},
+				d.PushButton{AssignTo: &cancel, Text: "Отмена", ToolTipText: "Закрыть окно без добавления репозитория. Исходники останутся на диске.", OnClicked: func() { dialog.Cancel() }},
 			}},
 		},
 	}

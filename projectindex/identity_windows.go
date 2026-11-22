@@ -35,7 +35,11 @@ func FolderID(root *os.Root) (string, error) {
 	if err = windows.GetFileInformationByHandle(windows.Handle(dir.Fd()), &info); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%08x:%08x%08x", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow), nil
+	return windowsFolderID(info), nil
+}
+
+func windowsFolderID(info windows.ByHandleFileInformation) string {
+	return fmt.Sprintf("%08x:%08x%08x", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow)
 }
 
 func isLink(info fs.FileInfo) bool {

@@ -174,8 +174,12 @@ func (a api) post(ctx context.Context, endpoint string, data, result any) error 
 }
 
 func (a api) projectStatus(ctx context.Context, name string, create bool) (status, error) {
+	return a.getStatus(ctx, name, create, url.Values{"project": {name}})
+}
+
+func (a api) getStatus(ctx context.Context, name string, create bool, query url.Values) (status, error) {
 	var value status
-	err := a.request(ctx, http.MethodGet, "status?"+url.Values{"project": {name}}.Encode(), "", nil, &value)
+	err := a.request(ctx, http.MethodGet, "status?"+query.Encode(), "", nil, &value)
 	if create && hasCode(err, http.StatusNotFound) {
 		err = a.post(ctx, "projects", map[string]string{"project": name}, &value)
 	}

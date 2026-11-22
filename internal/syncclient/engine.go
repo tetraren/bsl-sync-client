@@ -193,7 +193,7 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 
 func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, watcher *fsnotify.Watcher,
 	touches map[string]bool, forceFull bool, approval string, emit func(string, ...any)) (Progress, bool, bool, error) {
-	release, guardErr := projectindex.Guard(ctx, e.db.db, false)
+	release, guardErr := e.db.exchangeGuard(ctx)
 	if guardErr != nil {
 		return progressFrom(cache.remote), false, false, guardErr
 	}
@@ -224,7 +224,7 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 		return progress, false, false, errors.New("выбранная папка была заменена, синхронизация приостановлена")
 	}
 	if state.rootID != "" && state.rootID != rootID && project.FolderID == "" {
-		return progress, false, false, errors.New("проект привязан к другой папке. Выберите папку через «Переместить»")
+		return progress, false, false, errors.New("имя репозитория привязано к прежней папке. Для переноса выберите «Переместить...». Если серверная копия уже удалена, выберите «Убрать...» и добавьте папку заново")
 	}
 	full := forceFull || cache.files == nil || needsFullScan(root.FS(), touches, cache.dirs, cache.files)
 	attached := false
@@ -364,7 +364,7 @@ func needsIndexStatus(remote status) bool {
 }
 
 func (e *Engine) pollIndex(ctx context.Context, project Project, cache *scanState, progress Progress) (Progress, error) {
-	release, err := projectindex.Guard(ctx, e.db.db, false)
+	release, err := e.db.exchangeGuard(ctx)
 	if err != nil {
 		return progress, err
 	}

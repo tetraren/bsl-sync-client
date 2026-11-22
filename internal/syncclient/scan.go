@@ -158,8 +158,8 @@ func readStable(ctx context.Context, root *os.Root, name string, destination io.
 	if !before.Mode().IsRegular() {
 		return fileState{}, errors.New("ожидался обычный файл")
 	}
-	if before.Size() > fileLimit(name) {
-		return fileState{}, fmt.Errorf("файл превышает лимит %d МиБ", fileLimit(name)>>20)
+	if limit := fileLimit(name); before.Size() > limit {
+		return fileState{}, fmt.Errorf("файл превышает лимит %d байт (%.2f МиБ)", limit, float64(limit)/(1<<20))
 	}
 	file, err := root.Open(name)
 	if err != nil {
