@@ -64,6 +64,7 @@ type application struct {
 	repoLocation                    *walk.Label
 	journal                         *walk.TextEdit
 	events                          []string
+	lastJournalError                string
 	addButton, actionsButton, check *walk.PushButton
 	menuHint                        *walk.Label
 	conversion                      *conversion

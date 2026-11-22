@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -318,4 +320,108 @@ func verifyBatch(body io.Reader, pending map[string]fileChange) (int, error) {
 		return 0, fmt.Errorf("unexpected batch suffix: %v", err)
 	}
 	return count, nil
+}
+
+func TestIndexFailurePollsWithoutRescanningOrRepeatingError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	folder := t.TempDir()
+	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(folder, "Module.bsl"), []byte("// source"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	project := Project{Name: "sample", Folder: folder}
+	const owner = "54efe865-c7b1-4285-85ca-9a83ac24022f"
+	planID := strings.Repeat("a", 64)
+	var lock sync.Mutex
+	var polls int
+	var committed bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lock.Lock()
+		defer lock.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		reply := func(s status) {
+			s.Project, s.Owner, s.SyncState = project.Name, owner, "ready"
+			_ = json.NewEncoder(w).Encode(s)
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "GET /sync/v1/status":
+			if !committed {
+				w.WriteHeader(404)
+				return
+			}
+			polls++
+			state := "insufficient_memory"
+			if polls == 2 {
+				state = "pending"
+			}
+			if polls == 4 {
+				reply(status{Revision: 1, IndexedRevision: 1, IndexState: "ready"})
+				return
+			}
+			reply(status{Revision: 1, IndexState: state, AnalyzerMemoryLimitBytes: 1536 << 20})
+		case "POST /sync/v1/projects":
+			reply(status{IndexState: "empty"})
+		case "POST /sync/v1/plan":
+			_ = json.NewEncoder(w).Encode(plan{ID: planID, Upload: []string{"Module.bsl"}})
+		case "PUT /sync/v1/files":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(204)
+		case "POST /sync/v1/commit":
+			committed = true
+			reply(status{Revision: 1, LastPlanID: planID, IndexState: "metrics_unavailable"})
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(400)
+		}
+	}))
+	defer server.Close()
+
+	db, err := OpenDatabase(filepath.Join(dataDir, "sync.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var log bytes.Buffer
+	cfg := Config{Hub: server.URL + "/sync", CheckSeconds: 1}
+	engine := NewEngine(cfg, db, nil, func(*os.Root) (string, error) { return "fixture-folder", nil }, slog.New(slog.NewTextHandler(&log, nil)))
+	engine.hub = api{base: cfg.Hub, http: server.Client(), tokens: fixtureToken{}}
+	reports := make(chan Progress, 32)
+	var journal []string
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		engine.RunProject(ctx, project, nil, func(p Progress) { reports <- p }, func(_ time.Time, message string) {
+			journal = append(journal, message)
+		})
+	}()
+	defer func() { cancel(); <-done }()
+	accepted := false
+	for {
+		select {
+		case p := <-reports:
+			if p.IndexState == "metrics_unavailable" && p.Message == "Файлы отправлены, Hub ожидает подтверждение от BSL LS" {
+				accepted = true
+			}
+			if accepted && strings.Contains(p.Message, "локального индекса") {
+				t.Fatalf("index polling unexpectedly began a local scan: %s", p.Message)
+			}
+			if p.IndexState == "ready" && p.Revision == 1 {
+				cancel()
+				<-done
+				if !accepted {
+					t.Fatal("new confirmation message was missing")
+				}
+				output := strings.Join(journal, " ")
+				for _, got := range []string{output, log.String()} {
+					if strings.Count(got, "недостаточно памяти") != 1 || !strings.Contains(got, "1,5 ГиБ") {
+						t.Fatalf("unexpected error log: %s", got)
+					}
+				}
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal("index did not recover")
+		}
+	}
 }

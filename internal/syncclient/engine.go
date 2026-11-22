@@ -31,6 +31,7 @@ type Progress struct {
 	Confirmation  string
 	LoginRequired bool
 	FolderMissing bool
+	indexError    string
 }
 
 type Check struct{ Confirm string }
@@ -103,30 +104,35 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 	lastError := ""
 	publish := func(next Progress, err error) {
 		if err != nil {
-			e.logFailure(project.Name, "Ошибка синхронизации", err)
 			next.Message = err.Error()
 			next.LoginRequired = errors.Is(err, ErrLoginRequired)
 			next.FolderMissing = errors.Is(err, ErrFolderNotFound)
 			if next.FolderMissing {
 				next.DeleteCount, next.Confirmation = 0, ""
 			}
-			if next.Message != lastError {
-				emit("Ошибка [%s]: %s", project.Name, next.Message)
-				lastError = next.Message
+			message := fmt.Sprintf("Ошибка [%s]: %s", project.Name, next.Message)
+			if message != lastError {
+				lastError = message
+				e.logFailure(project.Name, "Ошибка синхронизации", err)
+				emit("%s", message)
 			}
-		} else {
-			lastError = ""
-			if next.IndexState == "error" && (last.IndexState != "error" || next.Revision != last.Revision) {
+		} else if next.indexError != "" {
+			message := fmt.Sprintf("Ошибка индексации [%s]: %s", project.Name, next.indexError)
+			if message != lastError {
+				lastError = message
 				if e.logger != nil {
-					e.logger.Error("Ошибка индексации на BSL Hub", "project", project.Name, "revision", next.Revision)
+					e.logger.Error("Ошибка индексации на BSL Hub", "project", project.Name, "revision", next.Revision, "detail", next.indexError)
 				}
-				emit("Ошибка индексации [%s]", project.Name)
+				emit("%s", message)
 			}
+		} else if next.IndexState == "ready" {
+			lastError = ""
 		}
 		last = next
 		report(next)
 	}
 	full, approval, failures := true, "", 0
+	lastFull := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
@@ -150,7 +156,11 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 			watcher, closeWatch = e.watchProject(ctx, project, notes, watchLost)
 			full = true
 			schedule(0)
-		case <-periodic.C:
+		case now := <-periodic.C:
+			if cache.files != nil && needsIndexStatus(cache.remote) && now.Sub(lastFull) < max(10*time.Minute, interval) {
+				// Index polling is independent. A slower control pass still catches lost events.
+				continue
+			}
 			full = true
 			schedule(0)
 		case <-indexPoll.C:
@@ -166,6 +176,9 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 			due = nil
 			names, overflow := notes.take()
 			next, recheck, scanned, err := e.cycle(ctx, project, &cache, watcher, names, full || overflow, approval, emit, report)
+			if scanned && (full || overflow) {
+				lastFull = time.Now()
+			}
 			if ctx.Err() != nil {
 				return
 			}
@@ -493,6 +506,7 @@ func (e *Engine) pollIndex(ctx context.Context, project Project, cache *scanStat
 }
 
 func progressFrom(remote status) Progress {
+	issue := indexIssue(remote)
 	message := "Синхронизировано"
 	if remote.Revision == 0 {
 		message = "Файлы ещё не опубликованы"
@@ -500,20 +514,36 @@ func progressFrom(remote status) Progress {
 	switch remote.IndexState {
 	case "pending":
 		message = "Файлы отправлены, индекс обновляется"
-	case "error":
-		message = "Файлы отправлены, ошибка индексации"
-	case "waiting_memory":
-		message = "Файлы отправлены, индекс ожидает свободной памяти"
-	case "insufficient_memory":
-		message = "Файлы отправлены, оценка памяти для индекса превышает бюджет анализатора"
+	case "error", "waiting_memory", "insufficient_memory", "index_interrupted":
+		message = "Файлы отправлены, " + issue
 	case "metrics_unavailable":
-		message = "Файлы отправлены, Hub ожидает показатели памяти анализатора"
-	case "index_interrupted":
-		message = "Анализатор перезапустился во время индексации. Повтор при новой ревизии или увеличении бюджета"
+		message = "Файлы отправлены, Hub ожидает подтверждение от BSL LS"
 	case "evicted":
 		message = "Файлы отправлены, индекс выгружен до следующего запроса анализа"
 	}
-	return Progress{Message: message, Revision: remote.Revision, IndexState: remote.IndexState, IndexedAt: remote.IndexedAt}
+	return Progress{Message: message, Revision: remote.Revision, IndexState: remote.IndexState, IndexedAt: remote.IndexedAt, indexError: issue}
+}
+
+func indexIssue(remote status) string {
+	var issue string
+	switch remote.IndexState {
+	case "error":
+		issue = "BSL LS не завершил индексацию"
+	case "waiting_memory":
+		issue = "BSL LS ожидает свободной памяти для индексации"
+	case "insufficient_memory":
+		issue = "для индексации в BSL LS недостаточно памяти"
+	case "index_interrupted":
+		issue = "BSL LS перезапустился во время индексации"
+	default:
+		return ""
+	}
+	if remote.AnalyzerMemoryLimitBytes > 0 {
+		const gib = 1 << 30
+		limit := strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.2f", float64(remote.AnalyzerMemoryLimitBytes)/gib), "0"), ".")
+		issue += " (лимит контейнера " + strings.ReplaceAll(limit, ".", ",") + " ГиБ)"
+	}
+	return issue
 }
 
 func (e *Engine) matchRemote(ctx context.Context, id, rootID string, state *repositoryState, remote status) error {

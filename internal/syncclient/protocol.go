@@ -121,15 +121,16 @@ type batchChange struct {
 }
 
 type status struct {
-	Project         string     `json:"project"`
-	Owner           string     `json:"owner"`
-	Version         string     `json:"version"`
-	Revision        int64      `json:"revision"`
-	LastPlanID      string     `json:"lastPlanId"`
-	SyncState       string     `json:"syncState"`
-	IndexState      string     `json:"indexState"`
-	IndexedRevision int64      `json:"indexedRevision"`
-	IndexedAt       *time.Time `json:"indexedAt"`
+	Project                  string     `json:"project"`
+	Owner                    string     `json:"owner"`
+	Version                  string     `json:"version"`
+	Revision                 int64      `json:"revision"`
+	LastPlanID               string     `json:"lastPlanId"`
+	SyncState                string     `json:"syncState"`
+	IndexState               string     `json:"indexState"`
+	IndexedRevision          int64      `json:"indexedRevision"`
+	IndexedAt                *time.Time `json:"indexedAt"`
+	AnalyzerMemoryLimitBytes int64      `json:"analyzerMemoryLimitBytes,omitempty"`
 }
 
 type plan struct {

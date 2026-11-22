@@ -156,6 +156,12 @@ func (a *application) recordEvent(at time.Time, message string) {
 	if message == "" {
 		return
 	}
+	if strings.HasPrefix(message, "Ошибка") {
+		if message == a.lastJournalError {
+			return
+		}
+		a.lastJournalError = message
+	}
 	a.events = append(a.events, at.Local().Format("15:04")+" "+message)
 	if len(a.events) > maxEvents {
 		a.events = a.events[len(a.events)-maxEvents:]
