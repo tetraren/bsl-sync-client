@@ -25,28 +25,38 @@ import (
 const title = "BSL Sync Client"
 
 type task struct {
+	cancel   context.CancelFunc
+	done     chan struct{}
 	project  syncclient.Project
 	checks   chan syncclient.Check
 	progress syncclient.Progress
 }
 
+type projectWorkers struct {
+	ctx      context.Context
+	stop     context.CancelFunc
+	engine   *syncclient.Engine
+	previous <-chan struct{}
+	group    sync.WaitGroup
+}
+
 type application struct {
-	ctx        context.Context
-	dir        string
-	exe        string
-	config     syncclient.Config
-	db         *syncclient.Database
-	errors     *slog.Logger
-	oauth      *syncclient.OAuth
-	signed     bool
-	hubVersion string
-	busy       bool
-	cancelAuth context.CancelFunc
-	operations sync.WaitGroup
+	ctx         context.Context
+	dir         string
+	exe         string
+	config      syncclient.Config
+	db          *syncclient.Database
+	errors      *slog.Logger
+	oauth       *syncclient.OAuth
+	signed      bool
+	stopVersion context.CancelFunc
+	busy        bool
+	cancelAuth  context.CancelFunc
+	operations  sync.WaitGroup
 
 	tasks       map[string]*task
 	generation  int
-	stopWorkers context.CancelFunc
+	workers     *projectWorkers
 	workersDone <-chan struct{}
 	removing    string
 	reindexing  string
@@ -161,13 +171,13 @@ func (a *application) createWindow(icon *walk.Icon) error {
 		Size: d.Size{Width: 820, Height: 565}, Layout: d.VBox{Margins: d.Margins{Left: 14, Top: 12, Right: 14, Bottom: 12}},
 		Children: []d.Widget{
 			d.Composite{Layout: d.HBox{MarginsZero: true}, Children: []d.Widget{
-				d.Label{Text: "Адрес BSL Hub (OAuth)"},
+				d.Label{Text: "Адрес"},
 				d.LineEdit{AssignTo: &a.hub, Text: a.config.Hub, OnEditingFinished: func() { a.saveConnection(false) }},
 				d.PushButton{AssignTo: &a.sign, Text: "Войти", OnClicked: a.toggleSignIn},
 				d.PushButton{Text: "Настройки", ToolTipText: "Изменить интервал проверки и настроить запуск клиента при входе в Windows.", OnClicked: a.openSettings},
 			}},
 			d.Composite{Layout: d.HBox{MarginsZero: true}, Children: []d.Widget{
-				d.Label{AssignTo: &a.session, Text: "Вход не выполнен"},
+				d.Label{AssignTo: &a.session, Text: "BSL Hub: вход не выполнен (OAuth)"},
 			}},
 			d.VSplitter{HandleWidth: 7, Children: []d.Widget{
 				d.GroupBox{Title: "Репозитории", Layout: d.VBox{}, Children: []d.Widget{
@@ -280,7 +290,8 @@ func (a *application) displayError(err error) {
 }
 
 func (a *application) restoreSession() {
-	a.oauth, a.signed, a.hubVersion = nil, false, ""
+	a.oauth, a.signed = nil, false
+	a.watchHubVersion()
 	if a.config.Issuer == "" || a.config.ClientID == "" {
 		a.updateSession("")
 		return
@@ -291,26 +302,47 @@ func (a *application) restoreSession() {
 	}
 	if err != nil {
 		a.errors.Error("Не удалось восстановить вход", "error", err)
-		a.updateSession(err.Error())
+		a.updateSession("Не удалось восстановить вход: " + err.Error())
 		return
 	}
 	a.oauth, a.signed = auth, auth.SignedIn()
 	a.updateSession("")
-	if !a.signed {
-		return
+}
+
+func (a *application) watchHubVersion() {
+	if a.stopVersion != nil {
+		a.stopVersion()
 	}
 	connection := a.config
+	if syncclient.ValidateConnection(connection) != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(a.ctx)
+	a.stopVersion = cancel
 	a.operations.Go(func() {
-		discovered, err := syncclient.DiscoverConnection(a.ctx, connection)
-		if err != nil || discovered.HubVersion == "" || a.ctx.Err() != nil {
-			return
-		}
-		a.window.Synchronize(func() {
-			if a.signed && a.oauth == auth {
-				a.hubVersion = discovered.HubVersion
-				a.updateSession("")
+		for ctx.Err() == nil {
+			discovered, err := syncclient.DiscoverConnection(ctx, connection)
+			delay := 20 * time.Second
+			if err == nil {
+				delay = 2 * time.Minute
+				a.window.Synchronize(func() {
+					if ctx.Err() == nil && a.config.Hub == connection.Hub && a.config.HubVersion != discovered.HubVersion {
+						a.config.HubVersion = discovered.HubVersion
+						if a.signed && !a.busy {
+							a.updateSession("")
+						}
+						if err := saveConfig(a.dir, a.config); err != nil {
+							a.errors.Error("Не удалось сохранить версию Hub", "error", err)
+						}
+					}
+				})
 			}
-		})
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+		}
 	})
 }
 
@@ -329,7 +361,7 @@ func (a *application) saveConnection(showInvalid bool) bool {
 	if next.Hub == a.config.Hub {
 		return true
 	}
-	next.Issuer, next.ClientID = "", ""
+	next.Issuer, next.ClientID, next.HubVersion = "", "", ""
 	if err := saveConfig(a.dir, next); err != nil {
 		a.showError(err)
 		return false
@@ -343,10 +375,7 @@ func (a *application) saveConnection(showInvalid bool) bool {
 }
 
 func (a *application) signedInMessage() string {
-	if a.hubVersion != "" {
-		return "Вход выполнен, версия BSL Hub " + a.hubVersion
-	}
-	return "Вход выполнен"
+	return strings.TrimSpace("BSL Hub "+a.config.HubVersion) + ", вход выполнен"
 }
 
 func (a *application) updateSession(message string) {
@@ -357,7 +386,7 @@ func (a *application) updateSession(message string) {
 		a.sign.SetToolTipText("Завершить сеанс BSL Hub. Список репозиториев сохранится.")
 	}
 	if message == "" {
-		message = "Вход не выполнен"
+		message = "BSL Hub: вход не выполнен (OAuth)"
 		if a.signed {
 			message = a.signedInMessage()
 		}
@@ -442,14 +471,15 @@ func (a *application) toggleSignIn() {
 		a.window.Synchronize(func() {
 			a.busy, a.cancelAuth, a.signed = false, nil, login && err == nil
 			message := ""
-			if err != nil {
-				message = err.Error()
-				if !canceled {
-					a.recordEvent(time.Now(), "Ошибка подключения: "+message)
+			if err != nil && !canceled {
+				message = "Не удалось завершить сеанс: " + err.Error()
+				if login {
+					message = "Не удалось войти в BSL Hub: " + err.Error()
 				}
+				a.recordEvent(time.Now(), message)
 			}
 			if a.signed {
-				a.oauth, a.hubVersion = auth, connection.HubVersion
+				a.oauth, a.config.HubVersion = auth, connection.HubVersion
 				a.config.Issuer, a.config.ClientID = connection.Issuer, connection.ClientID
 				a.loadProgress()
 				if err := saveConfig(a.dir, a.config); err != nil {
@@ -464,80 +494,106 @@ func (a *application) toggleSignIn() {
 }
 
 func (a *application) restartWorkers() {
-	if a.stopWorkers != nil {
-		a.stopWorkers()
-		a.stopWorkers = nil
+	if a.workers != nil {
+		a.workers.stop()
+		a.workers = nil
 	}
 	a.generation++
-	generation := a.generation
 	a.tasks = make(map[string]*task)
-	if !a.config.Paused && (a.config.Import == nil || a.conversion != nil) && a.signed && a.oauth != nil && len(a.config.Projects) > 0 {
+	if (a.config.Import == nil || a.conversion != nil) && a.signed && a.oauth != nil {
 		ctx, cancel := context.WithCancel(a.ctx)
-		a.stopWorkers = cancel
-		previous, done := a.workersDone, make(chan struct{})
+		workers := &projectWorkers{ctx: ctx, stop: cancel, previous: a.workersDone,
+			engine: syncclient.NewEngine(a.config, a.db, a.oauth, folderIdentity, a.errors)}
+		a.workers = workers
+		done := make(chan struct{})
 		a.workersDone = done
-		engine := syncclient.NewEngine(a.config, a.db, a.oauth, folderIdentity, a.errors)
-		tasks := make([]*task, 0, len(a.config.Projects))
 		for _, project := range a.config.Projects {
-			if project.Removal != nil || project.Name == a.removing {
-				continue
-			}
-			job := &task{project: project, checks: make(chan syncclient.Check, 1),
-				progress: syncclient.Progress{Message: "Ожидание проверки"}}
-			a.tasks[project.Name] = job
-			tasks = append(tasks, job)
+			a.startProject(project)
 		}
 		go func() {
 			defer close(done)
-			if previous != nil {
-				<-previous
+			<-ctx.Done()
+			if workers.previous != nil {
+				<-workers.previous
 			}
-			if ctx.Err() != nil {
-				return
-			}
-			var group sync.WaitGroup
-			for _, job := range tasks {
-				group.Go(func() {
-					engine.RunProject(ctx, job.project, job.checks, func(progress syncclient.Progress) {
-						if ctx.Err() != nil {
-							return
-						}
-						a.window.Synchronize(func() {
-							if a.generation != generation {
-								return
-							}
-							job.progress = progress
-							a.progress[job.project.Name] = progress
-							if progress.LoginRequired && a.signed && !a.busy {
-								a.signed = false
-								a.updateSession("Повторите вход через OAuth")
-								a.restartWorkers()
-								return
-							}
-							a.refreshList()
-						})
-					}, func(at time.Time, message string) {
-						if ctx.Err() != nil {
-							return
-						}
-						a.window.Synchronize(func() {
-							if a.generation == generation {
-								a.recordEvent(at, message)
-							}
-						})
-					})
-				})
-			}
-			group.Wait()
+			workers.group.Wait()
 		}()
 	}
 	a.refreshList()
+}
+
+func (a *application) startProject(project syncclient.Project) {
+	workers := a.workers
+	if workers == nil || project.Removal != nil || project.Name == a.removing || project.Name == a.reindexing || a.tasks[project.Name] != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(workers.ctx)
+	job := &task{project: project, checks: make(chan syncclient.Check, 1), cancel: cancel,
+		done: make(chan struct{}), progress: syncclient.Progress{Message: "Ожидание проверки"}}
+	a.tasks[project.Name] = job
+	paused := a.config.Paused
+	workers.group.Go(func() {
+		defer close(job.done)
+		if workers.previous != nil {
+			<-workers.previous
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if paused {
+			workers.engine.WatchPaused(ctx, project)
+			return
+		}
+		workers.engine.RunProject(ctx, project, job.checks, func(progress syncclient.Progress) {
+			if ctx.Err() != nil {
+				return
+			}
+			a.window.Synchronize(func() {
+				if a.tasks[project.Name] != job {
+					return
+				}
+				job.progress = progress
+				a.progress[project.Name] = progress
+				if progress.LoginRequired && a.signed && !a.busy {
+					a.signed = false
+					a.updateSession("BSL Hub: требуется повторный вход (OAuth)")
+					a.restartWorkers()
+					return
+				}
+				a.refreshList()
+			})
+		}, func(at time.Time, message string) {
+			if ctx.Err() == nil {
+				a.window.Synchronize(func() {
+					if a.tasks[project.Name] == job {
+						a.recordEvent(at, message)
+					}
+				})
+			}
+		})
+	})
+}
+
+// Wait for this repository, including any worker from a retiring session.
+func (a *application) stopProject(name string) <-chan struct{} {
+	if job := a.tasks[name]; job != nil {
+		delete(a.tasks, name)
+		job.cancel()
+		return job.done
+	}
+	if a.workers != nil {
+		return a.workers.previous
+	}
+	return a.workersDone
 }
 
 func (a *application) selected() (int, *task) {
 	index := a.list.CurrentIndex()
 	if index < 0 || index >= len(a.config.Projects) {
 		return -1, nil
+	}
+	if a.config.Paused {
+		return index, nil
 	}
 	return index, a.tasks[a.config.Projects[index].Name]
 }
@@ -557,6 +613,8 @@ func (a *application) refreshList() {
 			message = "Удаление с BSL Hub…"
 		case project.Removal != nil:
 			message = "Удаление не завершено"
+		case project.Name == a.reindexing:
+			message = "Сверка локального индекса…"
 		case a.conversion != nil && project.Name == a.conversion.project:
 			message = a.conversion.stage
 		case a.config.Import != nil || a.conversion != nil || a.config.Paused:
@@ -568,7 +626,11 @@ func (a *application) refreshList() {
 				message = syncclient.ErrFolderNotFound.Error()
 			}
 		}
-		rows = append(rows, project.Name+"  ·  "+message)
+		row := project.Name
+		if message != "" {
+			row += "  ·  " + message
+		}
+		rows = append(rows, row)
 		names = append(names, project.Name)
 	}
 	if a.conversion != nil && a.conversion.kind != "pack" {
@@ -697,7 +759,8 @@ func (a *application) addFolder(folder string) {
 	} else if code == walk.DlgCmdOK {
 		added := a.config.Projects[len(a.config.Projects)-1]
 		a.recordEvent(time.Now(), fmt.Sprintf("Добавлен репозиторий [%s] -> %s", added.Folder, added.Name))
-		a.restartWorkers()
+		a.startProject(added)
+		a.refreshList()
 		_ = a.list.SetCurrentIndex(len(a.config.Projects) - 1)
 	}
 }

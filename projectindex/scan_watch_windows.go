@@ -188,7 +188,19 @@ func (w *recursiveScanWatch) close() {
 	if w.pending {
 		windows.CancelIoEx(w.folder, &w.operation)
 		var count uint32
-		windows.GetOverlappedResult(w.folder, &w.operation, &count, true)
+		err := windows.GetOverlappedResult(w.folder, &w.operation, &count, true)
+		// A client notification can complete just before cancellation while the
+		// waiter is stopping. Deliver it before releasing the durable index.
+		if w.overflow != nil && !errors.Is(err, windows.ERROR_OPERATION_ABORTED) {
+			if err == nil && count > 0 && count <= uint32(len(w.buffer)) {
+				err = scanNotifications(w.buffer[:count], w.visit)
+			} else if err == nil {
+				err = windows.ERROR_NOTIFY_ENUM_DIR
+			}
+			if err != nil {
+				w.overflow(err)
+			}
+		}
 	}
 	w.pin.Unpin()
 	w.closeHandles()

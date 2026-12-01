@@ -46,12 +46,14 @@ func OpenDatabase(name string) (*Database, error) {
 	if err != nil {
 		return nil, err
 	}
-	// This is an optional cache owned by Sync Client. It is separate from the
-	// complete tree generations used by BSL Unpack.
+	// Client manifests are independent of upload plans and BSL Unpack generations.
 	if _, err := store.Exec(`CREATE TABLE IF NOT EXISTS sync_local_cache(
 binding TEXT NOT NULL, root_id TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL,
 mtime INTEGER NOT NULL, hash TEXT NOT NULL, stamp TEXT NOT NULL,
-PRIMARY KEY(binding, path)) WITHOUT ROWID`); err != nil {
+PRIMARY KEY(binding, path)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sync_local_state(
+binding TEXT PRIMARY KEY, root_id TEXT NOT NULL, epoch INTEGER NOT NULL,
+ready INTEGER NOT NULL, verify INTEGER NOT NULL) WITHOUT ROWID`); err != nil {
 		store.Close()
 		return nil, err
 	}
@@ -157,6 +159,7 @@ func (d *Database) forget(ctx context.Context, id string) error {
 	for _, stmt := range []string{
 		`DELETE FROM acknowledged WHERE binding = ?`,
 		`DELETE FROM sync_local_cache WHERE binding = ?`,
+		`DELETE FROM sync_local_state WHERE binding = ?`,
 		`DELETE FROM sync_status WHERE binding = ?`,
 		`DELETE FROM binding WHERE id = ?`,
 	} {

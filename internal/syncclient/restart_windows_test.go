@@ -1,18 +1,190 @@
 package syncclient
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"bsl-sync-client/projectindex"
 )
+
+func TestTransferMismatchRequestsLocalReconciliation(t *testing.T) {
+	for _, action := range []string{"add", "delete"} {
+		t.Run(action, func(t *testing.T) {
+			ctx := t.Context()
+			project := Project{Name: "sample", Folder: t.TempDir()}
+			config := Config{}
+			db, err := OpenDatabase(filepath.Join(t.TempDir(), "sync.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			engine := NewEngine(config, db, nil, projectindex.FolderID, nil)
+			name := filepath.Join(project.Folder, "module.bsl")
+			if err := os.WriteFile(name, []byte("before"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cache := scanState{localOnly: true}
+			if _, _, _, err := engine.cycle(ctx, project, &cache, nil, nil, false, "", nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			id := bindingID(config, project)
+			if err := db.bind(ctx, id, fixtureOwner, cache.rootID); err != nil {
+				t.Fatal(err)
+			}
+			changes, _ := compare(cache.files, nil)
+			if err := os.Remove(name); err != nil {
+				t.Fatal(err)
+			}
+			remote := status{Project: project.Name, Owner: fixtureOwner, SyncState: "ready"}
+			if action == "delete" {
+				// Acknowledge the old file, observe its deletion, then restore
+				// it behind the client's back before the delete can commit.
+				remote.Revision, remote.LastPlanID = 1, strings.Repeat("a", 64)
+				if err := db.prepare(ctx, id, remote.LastPlanID, 0, changes); err != nil {
+					t.Fatal(err)
+				}
+				state, err := db.read(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.acknowledge(ctx, id, &state, remote); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, _, err := engine.cycle(ctx, project, &cache, nil, nil, true, "", nil, nil); err != nil {
+					t.Fatal(err)
+				}
+				_, missing := compare(cache.files, state.files)
+				cache.missing, cache.since = deletionFingerprint(missing), time.Now().Add(-time.Minute)
+				if err := os.WriteFile(name, []byte("back"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/status":
+					_ = json.NewEncoder(w).Encode(remote)
+				case "/v1/plan":
+					p := plan{ID: strings.Repeat("b", 64)}
+					if action == "add" {
+						p.Upload = []string{"module.bsl"}
+					}
+					_ = json.NewEncoder(w).Encode(p)
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+					w.WriteHeader(400)
+				}
+			}))
+			defer server.Close()
+			engine.hub = api{server.URL, server.Client(), fixtureToken{}}
+			cache.binding, cache.localOnly = nil, false
+			_, _, _, err = engine.cycle(ctx, project, &cache, nil, nil, false, cache.missing, t.Logf, nil)
+			if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, errUnstable) {
+				t.Fatalf("expected mismatch for %s: %v", action, err)
+			}
+			s, err := db.indexState(ctx, id)
+			if err != nil || s.ready || !s.verify {
+				t.Fatalf("mismatch did not persist: %+v, %v", s, err)
+			}
+		})
+	}
+}
+
+func TestRestartReconcilesOnlyUnfinishedLocalWork(t *testing.T) {
+	ctx := t.Context()
+	project := Project{Name: "sample", Folder: t.TempDir()}
+	config := Config{}
+	db, err := OpenDatabase(filepath.Join(t.TempDir(), "sync.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	engine := NewEngine(config, db, nil, projectindex.FolderID, nil)
+	id := bindingID(config, project)
+	run := func(cache *scanState, wantScan bool) {
+		t.Helper()
+		scans := 0
+		_, _, _, err := engine.cycle(ctx, project, cache, nil, nil, false, "", nil, func(p Progress) {
+			if p.Message == "Подготовка локального индекса…" {
+				scans++
+			}
+		})
+		if err != nil || scans > 1 || (scans == 1) != wantScan {
+			t.Fatalf("scan count %d, want scan %v: %v", scans, wantScan, err)
+		}
+	}
+	fresh := func() *scanState { return &scanState{localOnly: true} }
+	run(fresh(), true) // An empty repository also has a complete index.
+	run(fresh(), false)
+
+	// Deliver a Windows notification, then close before the debounce timer.
+	watchCtx, cancel := context.WithCancel(ctx)
+	notes := engine.projectChanges(watchCtx, project)
+	_, stop, recursive := engine.watchProject(watchCtx, project, notes, make(chan struct{}, 1))
+	if !recursive {
+		cancel()
+		stop()
+		t.Fatal("recursive watcher unavailable")
+	}
+	err = os.WriteFile(filepath.Join(project.Folder, "a.bsl"), []byte("first"), 0600)
+	cancel()
+	stop()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := db.indexState(ctx, id)
+	if err != nil || s.ready {
+		t.Fatalf("notification lost at shutdown: %+v, %v", s, err)
+	}
+	cache := fresh()
+	run(cache, true)
+	if cache.files["a.bsl"].Size != 5 {
+		t.Fatal("reconciliation did not register a.bsl")
+	}
+	run(fresh(), false)
+
+	// Simulate an offline edit. A manual request survives restart and uses
+	// exactly one pass, including deletion of stale cache rows.
+	if err := os.Remove(filepath.Join(project.Folder, "a.bsl")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RequestFullCheck(ctx, config, project); err != nil {
+		t.Fatal(err)
+	}
+	run(fresh(), true)
+	cache = fresh()
+	run(cache, false)
+	if len(cache.files) != 0 {
+		t.Fatalf("stale manifest after full check: %v", cache.files)
+	}
+
+	// A check requested during a scan must survive that scan's commit.
+	notes = engine.projectChanges(ctx, project)
+	notes.mark("pending.bsl")
+	taken, _, _, err := notes.take(ctx, db, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RequestFullCheck(ctx, config, project); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.commitIndex(ctx, id, cache.rootID, taken.epoch, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	run(fresh(), true)
+	run(fresh(), false)
+}
 
 func TestRestartReusesLocalIndexAndResumesOriginalPlan(t *testing.T) {
 	ctx := t.Context()
@@ -90,14 +262,14 @@ func TestRestartReusesLocalIndexAndResumesOriginalPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := NewEngine(config, db, nil, projectindex.FolderID, nil)
-	files, _, err := before.scanLocal(ctx, id, rootID, root, nil, nil, func(string) {})
-	if err != nil {
+	local := scanState{localOnly: true}
+	if _, _, _, err := before.cycle(ctx, project, &local, nil, nil, false, "", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.bind(ctx, id, owner, rootID); err != nil {
 		t.Fatal(err)
 	}
-	changes, _ := compare(files, nil)
+	changes, _ := compare(local.files, nil)
 	if err := db.prepare(ctx, id, first, 0, changes[:1]); err != nil {
 		t.Fatal(err)
 	}
@@ -111,11 +283,17 @@ func TestRestartReusesLocalIndexAndResumesOriginalPlan(t *testing.T) {
 	if err := db.prepare(ctx, id, pending, 1, changes[1:]); err != nil {
 		t.Fatal(err)
 	}
+	// This new path sorts before the durable plan. Register the notification
+	// locally, then quit before the file can be sent.
+	write("a.bsl")
+	local.notes = before.projectChanges(ctx, project)
+	local.notes.mark("a.bsl")
+	if _, _, _, err := before.cycle(ctx, project, &local, nil, nil, false, "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// This new path sorts before the durable plan. It must not replace it.
-	write("a.bsl")
 
 	reopened, err := OpenDatabase(dbPath)
 	if err != nil {
@@ -123,19 +301,19 @@ func TestRestartReusesLocalIndexAndResumesOriginalPlan(t *testing.T) {
 	}
 	defer reopened.Close()
 	index, err := reopened.localIndex(ctx, id, rootID)
-	if err != nil || len(index) != 3 || index["d.bsl"].Stamp == "" {
+	if err != nil || len(index) != 4 || index["d.bsl"].Stamp == "" {
 		t.Fatalf("local index after restart: %v, %v", index, err)
 	}
 	engine := NewEngine(config, reopened, nil, projectindex.FolderID, nil)
 	engine.hub = api{base: config.Hub, http: server.Client(), tokens: fixtureToken{}}
 	var messages []string
-	progress, _, _, err := engine.cycle(ctx, project, &scanState{}, nil, nil, true, "", t.Logf, func(p Progress) {
+	progress, _, _, err := engine.cycle(ctx, project, &scanState{}, nil, nil, false, "", t.Logf, func(p Progress) {
 		messages = append(messages, p.Message)
 	})
 	if err != nil || progress.Revision != 3 {
 		t.Fatalf("resume: %+v, %v", progress, err)
 	}
-	if !slices.Contains(messages, "Сверка локального индекса…") || !slices.Contains(messages, "Выгрузка на BSL Hub [1/4]") {
+	if slices.Contains(messages, "Подготовка локального индекса…") || !slices.Contains(messages, "Выгрузка на BSL Hub [1/4]") {
 		t.Fatalf("wrong startup progress: %v", messages)
 	}
 	// Reading handlers have returned by here; stop the server before inspecting

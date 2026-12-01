@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,6 +10,21 @@ import (
 
 	"bsl-sync-client/internal/syncclient"
 )
+
+func TestStopProjectLeavesOtherWorkersRunning(t *testing.T) {
+	first, stopFirst := context.WithCancel(t.Context())
+	second, stopSecond := context.WithCancel(t.Context())
+	defer stopSecond()
+	removed := &task{cancel: stopFirst, done: make(chan struct{})}
+	neighbor := &task{cancel: stopSecond, done: make(chan struct{})}
+	app := application{tasks: map[string]*task{"removed": removed, "neighbor": neighbor}}
+	if wait := app.stopProject("removed"); wait != removed.done {
+		t.Fatal("removal must wait for the selected task")
+	}
+	if first.Err() == nil || second.Err() != nil || len(app.tasks) != 1 || app.tasks["neighbor"] != neighbor {
+		t.Fatal("wrong workers after removal")
+	}
+}
 
 func TestPauseAndIntervalSettingsSurviveReload(t *testing.T) {
 	dir := t.TempDir()
@@ -21,13 +37,14 @@ func TestPauseAndIntervalSettingsSurviveReload(t *testing.T) {
 	}
 	settings.Projects = []syncclient.Project{{Name: "test", Folder: filepath.Join(dir, "code")}}
 	settings.CheckSeconds = 17
+	settings.HubVersion = "0.4.5"
 	for _, paused := range []bool{true, false} {
 		settings.Paused = paused
 		if err := saveConfig(dir, settings); err != nil {
 			t.Fatal(err)
 		}
 		loaded, err := loadConfig(dir)
-		if err != nil || loaded.Paused != paused || loaded.CheckInterval() != 17*time.Second ||
+		if err != nil || loaded.HubVersion != settings.HubVersion || loaded.Paused != paused || loaded.CheckInterval() != 17*time.Second ||
 			len(loaded.Projects) != 1 || loaded.Projects[0] != settings.Projects[0] {
 			t.Fatalf("settings changed while reloading: %+v, %v", loaded, err)
 		}

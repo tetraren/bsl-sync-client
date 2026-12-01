@@ -9,41 +9,45 @@ import (
 	"time"
 
 	"bsl-sync-client/internal/syncclient"
-	"bsl-sync-client/projectindex"
 	"github.com/lxn/walk"
 )
 
 func (a *application) reindexSelected() {
-	index, _ := a.selected()
-	if index < 0 || a.reindexing != "" || a.removing != "" || a.config.Projects[index].Removal != nil {
+	index, job := a.selected()
+	if index < 0 || !a.available() || a.config.Projects[index].Removal != nil {
 		return
 	}
 	project := a.config.Projects[index]
-	dbPath := filepath.Join(a.dir, "sync.db")
+	if err := a.db.RequestFullCheck(a.ctx, a.config, project); err != nil {
+		a.showError(err)
+		return
+	}
+	a.recordEvent(time.Now(), "Полная проверка изменений ["+project.Name+"]")
+	if job != nil {
+		sendCheck(job, syncclient.Check{})
+		return
+	}
 	a.reindexing = project.Name
-	a.showSelection()
-	a.recordEvent(time.Now(), "Пересчёт локального индекса ["+project.Name+"]")
+	a.refreshList()
+	engine := syncclient.NewEngine(a.config, a.db, nil, folderIdentity, a.errors)
+	previous := a.stopProject(project.Name)
 	a.operations.Go(func() {
-		db, err := projectindex.Open(dbPath)
-		var stats projectindex.Stats
-		if err == nil {
-			stats, err = projectindex.Reindex(a.ctx, db, project.Folder, dbPath)
-			db.Close()
+		if previous != nil {
+			<-previous
 		}
+		count, err := engine.VerifyLocalIndex(a.ctx, project)
 		if a.ctx.Err() != nil {
 			return
 		}
 		a.window.Synchronize(func() {
 			a.reindexing = ""
-			a.showSelection()
+			a.startProject(project)
+			a.refreshList()
 			if err != nil {
 				a.showError(err)
 				return
 			}
-			a.recordEvent(time.Now(), fmt.Sprintf("Индекс [%s] пересчитан. Файлов: %d, обновлено: %d, пропало: %d", project.Name, stats.Files, stats.Updated, stats.Removed))
-			if job := a.tasks[project.Name]; job != nil && job.project.Folder == project.Folder {
-				sendCheck(job, syncclient.Check{})
-			}
+			a.recordEvent(time.Now(), fmt.Sprintf("Проверка [%s] завершена. Файлов в индексе: %d", project.Name, count))
 		})
 	})
 }
@@ -146,10 +150,10 @@ func (a *application) remove() {
 	if walk.MsgBox(a.window, title, message, walk.MsgBoxYesNo|walk.MsgBoxIconWarning|walk.MsgBoxDefButton2) != walk.DlgCmdYes {
 		return
 	}
-	previous := a.workersDone
 	a.removing = project.Name
+	previous := a.stopProject(project.Name)
 	a.updateConnectionControls()
-	a.restartWorkers()
+	a.refreshList()
 	a.attemptRemoval(project, previous)
 }
 
@@ -244,11 +248,15 @@ func (a *application) finishRemoval(project syncclient.Project, err error) {
 	a.removing = ""
 	if loginRequired {
 		a.signed = false
-		a.updateSession("Повторите вход через OAuth")
+		a.updateSession("BSL Hub: требуется повторный вход (OAuth)")
+		a.restartWorkers()
 	} else {
 		a.updateConnectionControls()
+		if index := a.projectIndex(project.Name); index >= 0 {
+			a.startProject(a.config.Projects[index])
+		}
+		a.refreshList()
 	}
-	a.restartWorkers()
 	if err != nil {
 		a.showError(err)
 	}

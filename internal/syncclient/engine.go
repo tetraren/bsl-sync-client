@@ -66,6 +66,9 @@ func (e *Engine) logFailure(project, operation string, err error) {
 }
 
 type scanState struct {
+	localOnly           bool
+	notes               *changesSeen
+	lastFailureID       int64
 	files               map[string]fileState
 	dirs                map[string]bool
 	rootID              string
@@ -77,16 +80,59 @@ type scanState struct {
 	compareAll, startup bool
 }
 
+func (e *Engine) projectChanges(ctx context.Context, project Project) *changesSeen {
+	notes := newChangesSeen()
+	id := bindingID(e.config, project)
+	notes.invalidate = func() error {
+		err := e.db.invalidateIndex(context.WithoutCancel(ctx), id, false)
+		if err != nil {
+			e.logFailure(project.Name, "Не удалось отметить изменения локального индекса", err)
+		}
+		return err
+	}
+	return notes
+}
+
+// WatchPaused keeps edits visible while exchange is paused. The first event
+// invalidates the saved manifest until verification or resume.
+func (e *Engine) WatchPaused(ctx context.Context, project Project) {
+	notes := e.projectChanges(ctx, project)
+	_, stop, recursive := e.watchProject(ctx, project, notes, make(chan struct{}, 1))
+	if !recursive {
+		// Without a subtree subscription we cannot account for nested edits.
+		notes.mark("")
+	}
+	<-ctx.Done()
+	stop()
+	notes.retryInvalidation()
+}
+
+// VerifyLocalIndex completes a durable full-check request for an inactive client.
+func (e *Engine) VerifyLocalIndex(ctx context.Context, project Project) (int, error) {
+	notes := e.projectChanges(ctx, project)
+	watcher, stop, _ := e.watchProject(ctx, project, notes, make(chan struct{}, 1))
+	defer func() {
+		stop()
+		notes.retryInvalidation()
+	}()
+	cache := scanState{notes: notes, localOnly: true}
+	_, _, _, err := e.cycle(ctx, project, &cache, watcher, nil, false, "", nil, nil)
+	return len(cache.files), err
+}
+
 func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan Check, report func(Progress), event func(time.Time, string)) {
 	emit := func(message string, args ...any) {
 		if event != nil {
 			event(time.Now(), fmt.Sprintf(message, args...))
 		}
 	}
-	notes := newChangesSeen()
+	notes := e.projectChanges(ctx, project)
 	watchLost := make(chan struct{}, 1)
-	watcher, closeWatch := e.watchProject(ctx, project, notes, watchLost)
-	defer func() { closeWatch() }()
+	watcher, closeWatch, recursive := e.watchProject(ctx, project, notes, watchLost)
+	defer func() {
+		closeWatch()
+		notes.retryInvalidation()
+	}()
 	interval := e.config.CheckInterval()
 	periodic := time.NewTicker(max(2*time.Minute, interval))
 	defer periodic.Stop()
@@ -99,10 +145,24 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 		timer.Reset(delay)
 		due = timer.C
 	}
-	cache := scanState{}
+	cache := scanState{notes: notes}
 	last := Progress{Message: "Ожидание проверки"}
 	lastError := ""
+	lastStatusPoll := time.Now()
 	publish := func(next Progress, err error) {
+		for _, f := range cache.remote.IndexFailures {
+			if f.ID <= cache.lastFailureID {
+				continue
+			}
+			cache.lastFailureID = f.ID
+			detail := f.message()
+			if event != nil {
+				event(f.At.Local(), fmt.Sprintf("Ошибка индексации [%s], ревизия %d, сбой №%d: %s", project.Name, f.Revision, f.ID, detail))
+			}
+			if e.logger != nil {
+				e.logger.Error("Сбой индексации на BSL Hub", "project", project.Name, "revision", f.Revision, "id", f.ID, "detail", detail)
+			}
+		}
 		if err != nil {
 			next.Message = err.Error()
 			next.LoginRequired = errors.Is(err, ErrLoginRequired)
@@ -131,8 +191,7 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 		last = next
 		report(next)
 	}
-	full, approval, failures := true, "", 0
-	lastFull := time.Now()
+	full, approval, failures := !recursive, "", 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -145,7 +204,6 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 			if command.Confirm != "" {
 				approval = command.Confirm
 			}
-			full = true
 			schedule(0)
 		case <-notes.wake:
 			if delay, pending := notes.delay(interval); due == nil && pending {
@@ -153,20 +211,21 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 			}
 		case <-watchLost:
 			closeWatch()
-			watcher, closeWatch = e.watchProject(ctx, project, notes, watchLost)
+			watcher, closeWatch, recursive = e.watchProject(ctx, project, notes, watchLost)
 			full = true
 			schedule(0)
-		case now := <-periodic.C:
-			if cache.files != nil && needsIndexStatus(cache.remote) && now.Sub(lastFull) < max(10*time.Minute, interval) {
-				// Index polling is independent. A slower control pass still catches lost events.
+		case <-periodic.C:
+			if recursive {
 				continue
 			}
 			full = true
 			schedule(0)
-		case <-indexPoll.C:
-			if due != nil || !needsIndexStatus(cache.remote) {
+		case now := <-indexPoll.C:
+			checkReady := cache.remote.IndexState == "ready" && now.Sub(lastStatusPoll) >= max(2*time.Minute, interval)
+			if due != nil || (!needsIndexStatus(cache.remote) && !checkReady) {
 				continue
 			}
+			lastStatusPoll = now
 			next, err := e.pollIndex(ctx, project, &cache, last)
 			if ctx.Err() != nil {
 				return
@@ -174,29 +233,31 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 			publish(next, err)
 		case <-due:
 			due = nil
-			names, overflow := notes.take()
-			next, recheck, scanned, err := e.cycle(ctx, project, &cache, watcher, names, full || overflow, approval, emit, report)
-			if scanned && (full || overflow) {
-				lastFull = time.Now()
-			}
+			next, recheck, scanned, err := e.cycle(ctx, project, &cache, watcher, nil, full, approval, emit, report)
 			if ctx.Err() != nil {
 				return
 			}
 			publish(next, err)
 			if err != nil {
 				cache.binding = nil
+				if !scanned {
+					// Reload the durable generation on retry. An interrupted
+					// notification batch is dirty; a transient guard error can
+					// still reuse a previously completed manifest.
+					cache.files = nil
+				}
 				folderMissing := errors.Is(err, ErrFolderNotFound)
 				if folderMissing {
 					approval, cache.missing = "", ""
 				}
-				full = !scanned || recheck || folderMissing || errors.Is(err, errUnstable) || errors.Is(err, fs.ErrNotExist)
+				full = (!scanned && full) || (!recursive && recheck) || errors.Is(err, errUnstable) || errors.Is(err, fs.ErrNotExist)
 				failures++
 				schedule(time.Duration(1<<min(failures, 5)) * time.Second)
 				continue
 			}
 			failures, full = 0, false
 			if recheck {
-				full = true
+				full = watcher != nil
 				schedule(2100 * time.Millisecond)
 			} else {
 				approval = ""
@@ -222,6 +283,9 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 	}
 	state := cache.binding
 	if cache.remote.Project == "" {
+		if history := state.observed.IndexFailures; len(history) > 0 {
+			cache.lastFailureID = history[len(history)-1].ID
+		}
 		if state.observed.Project == project.Name && state.observed.Owner == state.owner && state.observed.Revision == state.revision {
 			cache.remote = state.observed
 		} else {
@@ -250,6 +314,13 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 	if state.rootID != "" && state.rootID != rootID && project.FolderID == "" {
 		return progress, false, false, errors.New("имя репозитория привязано к прежней папке. Для переноса выберите «Переместить...». Если серверная копия уже удалена, выберите «Убрать...» и добавьте папку заново")
 	}
+	index, events, overflow, err := cache.notes.take(ctx, e.db, id)
+	if err != nil {
+		return progress, false, false, err
+	}
+	if cache.notes != nil {
+		touches = events
+	}
 	if cache.dirty == nil {
 		cache.dirty = make(map[string]bool)
 	}
@@ -257,11 +328,27 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 		cache.dirty[name] = true
 	}
 	starting := cache.files == nil
-	full := forceFull || starting || cache.missing != "" || needsFullScan(root.FS(), touches, cache.dirs, cache.files)
+	full := forceFull || overflow || index.verify || starting && (!index.ready || index.rootID != rootID)
+	prior := cache.files
+	if starting {
+		prior, err = e.db.localIndex(ctx, id, rootID)
+		if err != nil {
+			return progress, false, false, err
+		}
+		if !full {
+			cache.files, cache.rootID = prior, rootID
+			cache.dirs = map[string]bool{".": true}
+			for name := range prior {
+				rememberParents(cache.dirs, name)
+			}
+			cache.compareAll, cache.startup = true, true
+		}
+	}
+	full = full || needsFullScan(root.FS(), touches, cache.dirs)
 	attached := false
 	if full {
 		showStage(progress, "Подготовка локального индекса…")
-		files, dirs, scanErr := e.scanLocal(ctx, id, rootID, root, cache.files, touches, func(message string) {
+		files, dirs, scanErr := e.scanLocal(ctx, rootID, root, prior, touches, func(message string) {
 			showStage(progress, message)
 		})
 		if ctx.Err() != nil {
@@ -274,30 +361,50 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 		if scanErr != nil {
 			return progress, false, false, scanErr
 		}
+		if err := e.db.commitIndex(ctx, id, rootID, index.epoch, prior, files); err != nil {
+			return progress, false, false, err
+		}
 		cache.files, cache.dirs, cache.rootID = files, dirs, rootID
 		cache.compareAll = true
 		cache.startup = cache.startup || starting
 		attached = watchDirectories(watcher, project.Folder, dirs, func(err error) {
 			e.logFailure(project.Name, "Не удалось включить наблюдение за вложенной папкой", err)
 		})
-	} else {
+	} else if len(touches) > 0 {
 		observed := make(map[string]fileState)
+		before := make(map[string]fileState, len(touches))
 		for name := range touches {
 			if !selectedFile(name) {
 				continue
 			}
+			if old, ok := cache.files[name]; ok {
+				before[name] = old
+			}
 			file, err := readStable(ctx, root, name, io.Discard)
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
 			if err != nil {
 				return progress, false, false, fmt.Errorf("%s: %w", name, err)
 			}
 			observed[name] = file
 		}
-		if err := e.db.rememberFiles(ctx, id, rootID, cache.files, observed, false); err != nil {
+		if err := e.db.commitIndex(ctx, id, rootID, index.epoch, before, observed); err != nil {
 			return progress, false, false, err
+		}
+		for name := range before {
+			if _, ok := observed[name]; !ok {
+				delete(cache.files, name)
+				cache.compareAll = true
+			}
 		}
 		for name, file := range observed {
 			cache.files[name] = file
+			rememberParents(cache.dirs, name)
 		}
+	}
+	if cache.localOnly {
+		return progress, false, true, nil
 	}
 
 	if state.rootID != "" && state.rootID != rootID {
@@ -307,7 +414,10 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 		}
 		state.rootID = rootID
 	}
-	updates, waitForDelete := cache.changes(state.files, full, approval, &progress)
+	if cache.missing != "" {
+		cache.compareAll = true
+	}
+	updates, waitForDelete := cache.changes(state.files, cache.compareAll, approval, &progress)
 	clean := func() {
 		clear(cache.dirty)
 		cache.compareAll, cache.startup = false, false
@@ -403,6 +513,9 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 		pendingLength = 0
 		remote, err = e.transfer(ctx, root, project, rootID, id, state, updates[:n], n < len(updates), &traffic)
 		if err != nil {
+			if errors.Is(err, errUnstable) || errors.Is(err, fs.ErrNotExist) {
+				err = errors.Join(err, e.db.invalidateIndex(context.WithoutCancel(ctx), id, true))
+			}
 			return progress, attached || waitForDelete, true, err
 		}
 		synchronized += n
@@ -512,14 +625,47 @@ func progressFrom(remote status) Progress {
 		message = "Файлы ещё не опубликованы"
 	}
 	switch remote.IndexState {
+	case "unknown":
+		message = "Ожидается проверка индекса на BSL Hub"
 	case "pending":
 		message = "Файлы отправлены, индекс обновляется"
+		if remote.Indexing {
+			message = fmt.Sprintf("BSL LS индексирует ревизию %d", remote.Revision)
+		}
 	case "error", "waiting_memory", "insufficient_memory", "index_interrupted":
 		message = "Файлы отправлены, " + issue
+		if !remote.IndexRetryAt.IsZero() && len(remote.IndexFailures) > 0 {
+			f := remote.IndexFailures[len(remote.IndexFailures)-1]
+			message = fmt.Sprintf("%s. Следующая попытка с %s", f.message(), remote.IndexRetryAt.Local().Format("15:04:05"))
+			issue = ""
+		}
+		if remote.IndexState == "waiting_memory" {
+			issue = ""
+		}
 	case "metrics_unavailable":
 		message = "Файлы отправлены, Hub ожидает подтверждение от BSL LS"
 	case "evicted":
 		message = "Файлы отправлены, индекс выгружен до следующего запроса анализа"
+	}
+	if remote.PublicationState != "" && remote.Revision > 0 {
+		showCounts := remote.IndexState == "pending" || remote.IndexState == "waiting_memory"
+		switch remote.PublicationState {
+		case "pending":
+			message = "Ожидается публикация файлов"
+			showCounts = true
+		case "publishing", "recovering":
+			message = "Hub записывает файлы в рабочую папку"
+			showCounts = true
+		case "waiting_workspace":
+			message = "Для публикации Hub ожидает освобождения рабочей папки BSL LS"
+			showCounts = true
+		case "publication_error":
+			message = "Ошибка записи файлов в рабочую папку"
+			showCounts = false
+		}
+		if showCounts {
+			message += fmt.Sprintf(" (принято %d, опубликовано %d, индексировано %d)", remote.Revision, remote.PublishedRevision, remote.IndexedRevision)
+		}
 	}
 	return Progress{Message: message, Revision: remote.Revision, IndexState: remote.IndexState, IndexedAt: remote.IndexedAt, indexError: issue}
 }
@@ -707,8 +853,10 @@ func (e *Engine) transfer(ctx context.Context, root *os.Root, project Project, r
 	}
 	for _, change := range changes {
 		if change.Action == "delete" {
-			if _, err := current.Lstat(change.Path); !errors.Is(err, fs.ErrNotExist) {
-				return done, fmt.Errorf("%s: состояние файла изменилось, удаление отложено", change.Path)
+			if _, err := current.Lstat(change.Path); err == nil {
+				return done, fmt.Errorf("%s: удаление отложено: %w", change.Path, errUnstable)
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return done, fmt.Errorf("%s: %w", change.Path, err)
 			}
 			continue
 		}

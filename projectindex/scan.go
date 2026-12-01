@@ -12,8 +12,7 @@ import (
 )
 
 // Outstanding jobs keep their parent open after the walker leaves it. The
-// bounded jobs queue limits the number of these handles in addition to the
-// directories on the walker's current branch.
+// bounded jobs queue limits these handles in addition to the active branches.
 type scanDirectory struct {
 	root *os.Root
 	refs atomic.Int32
@@ -38,6 +37,9 @@ type ScanTreeOptions struct {
 	Directory func(string) error
 	Select    func(string) bool
 	Read      func(context.Context, *os.Root, string, string, fs.FileInfo, []byte) (File, error)
+	// DirectoryWorkers bounds active branches. Zero or one walks sequentially.
+	// Directory callbacks remain serialized when multiple branches are active.
+	DirectoryWorkers int
 }
 
 func ScanTree(ctx context.Context, root *os.Root, workers int, options ScanTreeOptions, record func(string, File) error) error {
@@ -61,7 +63,12 @@ func ScanTree(ctx context.Context, root *os.Root, workers int, options ScanTreeO
 	var group sync.WaitGroup
 	group.Go(func() {
 		defer close(jobs)
-		folded := make(map[string]string)
+		var branches sync.WaitGroup
+		var directoryMu sync.Mutex
+		var slots chan struct{}
+		if options.DirectoryWorkers > 1 {
+			slots = make(chan struct{}, options.DirectoryWorkers-1)
+		}
 		var walk func(*scanDirectory, string, fs.FileInfo) error
 		walk = func(dir *scanDirectory, prefix string, listed fs.FileInfo) error {
 			defer dir.release()
@@ -69,7 +76,10 @@ func ScanTree(ctx context.Context, root *os.Root, workers int, options ScanTreeO
 				return err
 			}
 			if options.Directory != nil {
-				if err := options.Directory(prefix); err != nil {
+				directoryMu.Lock()
+				err := options.Directory(prefix)
+				directoryMu.Unlock()
+				if err != nil {
 					return err
 				}
 			}
@@ -77,6 +87,8 @@ func ScanTree(ctx context.Context, root *os.Root, workers int, options ScanTreeO
 			if err != nil {
 				return fmt.Errorf("каталог %q: %w", prefix, err)
 			}
+			// Colliding paths first differ at two siblings.
+			folded := make(map[string]string)
 			for _, entry := range entries {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -95,7 +107,7 @@ func ScanTree(ctx context.Context, root *os.Root, workers int, options ScanTreeO
 				if !info.IsDir() && options.Select != nil && !options.Select(name) {
 					continue
 				}
-				key := strings.ToUpper(name)
+				key := strings.ToUpper(entry.Name())
 				if other, ok := folded[key]; ok {
 					return fmt.Errorf("совпадение имён %s и %s", name, other)
 				}
@@ -107,8 +119,19 @@ func ScanTree(ctx context.Context, root *os.Root, workers int, options ScanTreeO
 					}
 					sub := &scanDirectory{root: subroot}
 					sub.refs.Store(1)
-					if err := walk(sub, name+"/", info); err != nil {
-						return err
+					select {
+					case slots <- struct{}{}:
+						branches.Go(func() {
+							defer func() { <-slots }()
+							if err := walk(sub, name+"/", info); err != nil {
+								cancel(err)
+							}
+						})
+					default:
+						// Continue on this branch when all slots are busy.
+						if err := walk(sub, name+"/", info); err != nil {
+							return err
+						}
 					}
 					continue
 				}
@@ -130,6 +153,7 @@ func ScanTree(ctx context.Context, root *os.Root, workers int, options ScanTreeO
 		if err := walk(top, "", nil); err != nil {
 			cancel(err)
 		}
+		branches.Wait()
 	})
 	for range workers {
 		group.Go(func() {

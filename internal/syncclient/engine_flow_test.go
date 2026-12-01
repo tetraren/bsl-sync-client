@@ -24,12 +24,39 @@ import (
 type fixtureToken struct{}
 
 func TestIndexBudgetStatusKeepsAcceptedRevision(t *testing.T) {
-	for _, state := range []string{"waiting_memory", "insufficient_memory", "metrics_unavailable", "index_interrupted", "evicted"} {
+	for _, state := range []string{"unknown", "waiting_memory", "insufficient_memory", "metrics_unavailable", "index_interrupted", "evicted"} {
 		s := status{Revision: 2, IndexedRevision: 1, IndexState: state}
 		p := progressFrom(s)
-		if !needsIndexStatus(s) || p.Message == "Синхронизировано" || p.Revision != 2 || p.IndexState != state {
+		if !needsIndexStatus(s) || p.Message == "" || p.Message == "Синхронизировано" || p.Revision != 2 || p.IndexState != state {
 			t.Errorf("unexpected client status for %q: %+v", state, p)
 		}
+	}
+}
+
+func TestProgressShowsPublicationAndIndexSeparately(t *testing.T) {
+	ready := status{Revision: 698, PublishedRevision: 698, IndexedRevision: 698, PublicationState: "ready", IndexState: "ready"}
+	if p := progressFrom(ready); p.Message != "Синхронизировано" || p.Revision != 698 {
+		t.Fatalf("unexpected completed status: %+v", p)
+	}
+	s := status{Revision: 698, PublishedRevision: 202, IndexedRevision: 202, PublicationState: "pending", IndexState: "pending"}
+	p := progressFrom(s)
+	if !strings.Contains(p.Message, "Ожидается публикация") || !strings.Contains(p.Message, "принято 698, опубликовано 202, индексировано 202") {
+		t.Fatal(p.Message)
+	}
+	s.PublishedRevision, s.PublicationState, s.IndexState = 698, "ready", "waiting_memory"
+	p = progressFrom(s)
+	if p.indexError != "" || !strings.Contains(p.Message, "памяти") || !strings.Contains(p.Message, "опубликовано 698, индексировано 202") {
+		t.Fatal(p.Message)
+	}
+	s.IndexState, s.Indexing = "pending", true
+	if p := progressFrom(s); !strings.Contains(p.Message, "индексирует ревизию 698") || !needsIndexStatus(s) {
+		t.Fatal(p)
+	}
+	s.IndexState, s.Indexing = "error", false
+	s.IndexRetryAt = time.Now().Add(20 * time.Second)
+	s.IndexFailures = []indexFailure{{ID: 2, Revision: 698, Reason: "out_of_memory"}}
+	if p := progressFrom(s); p.indexError != "" || !strings.Contains(p.Message, "исчерпал память") || !strings.Contains(p.Message, "Следующая попытка") {
+		t.Fatal(p)
 	}
 }
 
@@ -352,14 +379,20 @@ func TestIndexFailurePollsWithoutRescanningOrRepeatingError(t *testing.T) {
 			}
 			polls++
 			state := "insufficient_memory"
+			var history []indexFailure
+			if polls >= 3 {
+				// Both retries failed between polls. A later ready response repeats the receipts.
+				at := time.Now().UTC()
+				history = []indexFailure{{1, 1, at.Add(-time.Minute), "out_of_memory"}, {2, 1, at, "out_of_memory"}}
+			}
 			if polls == 2 {
 				state = "pending"
 			}
 			if polls == 4 {
-				reply(status{Revision: 1, IndexedRevision: 1, IndexState: "ready"})
+				reply(status{Revision: 1, IndexedRevision: 1, IndexState: "ready", IndexFailures: history})
 				return
 			}
-			reply(status{Revision: 1, IndexState: state, AnalyzerMemoryLimitBytes: 1536 << 20})
+			reply(status{Revision: 1, IndexState: state, AnalyzerMemoryLimitBytes: 1536 << 20, IndexFailures: history})
 		case "POST /sync/v1/projects":
 			reply(status{IndexState: "empty"})
 		case "POST /sync/v1/plan":
@@ -414,6 +447,9 @@ func TestIndexFailurePollsWithoutRescanningOrRepeatingError(t *testing.T) {
 				}
 				output := strings.Join(journal, " ")
 				for _, got := range []string{output, log.String()} {
+					if strings.Count(got, "исчерпал память") != 2 {
+						t.Fatalf("missing or duplicated retry failures: %s", got)
+					}
 					if strings.Count(got, "недостаточно памяти") != 1 || !strings.Contains(got, "1,5 ГиБ") {
 						t.Fatalf("unexpected error log: %s", got)
 					}

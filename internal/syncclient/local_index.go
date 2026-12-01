@@ -2,11 +2,49 @@ package syncclient
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"os"
+	"path"
+	"slices"
 	"strings"
 
 	"bsl-sync-client/projectindex"
 )
+
+type localIndexState struct {
+	rootID        string
+	epoch         int64
+	ready, verify bool
+}
+
+func (d *Database) indexState(ctx context.Context, id string) (localIndexState, error) {
+	var s localIndexState
+	err := d.db.QueryRowContext(ctx, `SELECT root_id,epoch,ready,verify FROM sync_local_state WHERE binding=?`, id).
+		Scan(&s.rootID, &s.epoch, &s.ready, &s.verify)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return s, err
+}
+
+// Invalidate once per notification batch. A verification requested by the user
+// survives a restart even if another scan or upload is already running.
+func (d *Database) invalidateIndex(ctx context.Context, id string, verify bool) error {
+	_, err := d.db.ExecContext(ctx, `INSERT INTO sync_local_state(binding,root_id,epoch,ready,verify) VALUES (?,'',1,0,?)
+ON CONFLICT(binding) DO UPDATE SET epoch=epoch+1,ready=0,verify=max(verify,excluded.verify)`, id, verify)
+	return err
+}
+
+func (d *Database) RequestFullCheck(ctx context.Context, c Config, p Project) error {
+	return d.invalidateIndex(ctx, bindingID(c, p), true)
+}
+
+func rememberParents(dirs map[string]bool, name string) {
+	for dir := path.Dir(name); !dirs[dir]; dir = path.Dir(dir) {
+		dirs[dir] = true
+	}
+}
 
 func (d *Database) localIndex(ctx context.Context, binding, rootID string) (map[string]fileState, error) {
 	rows, err := d.db.QueryContext(ctx, `SELECT path,size,mtime,hash,stamp
@@ -27,40 +65,38 @@ FROM sync_local_cache WHERE binding=? AND root_id=?`, binding, rootID)
 	return files, rows.Err()
 }
 
-func (d *Database) rememberFiles(ctx context.Context, binding, rootID string, before, current map[string]fileState, full bool) error {
+// Commit the manifest and its completion marker together before any network
+// operation. A notification arriving after take keeps the next epoch dirty.
+func (d *Database) commitIndex(ctx context.Context, binding, rootID string, epoch int64, before, current map[string]fileState) error {
 	var changed, removed []string
 	for name, file := range current {
-		if file != before[name] {
-			if file.Stamp != "" {
-				changed = append(changed, name)
-			} else if before[name].Stamp != "" {
-				removed = append(removed, name)
-			}
+		if old, ok := before[name]; !ok || file != old {
+			changed = append(changed, name)
 		}
 	}
-	if full {
-		for name := range before {
-			if _, found := current[name]; !found {
-				removed = append(removed, name)
-			}
+	for name := range before {
+		if _, found := current[name]; !found {
+			removed = append(removed, name)
 		}
-	}
-	if len(changed)+len(removed) == 0 {
-		return nil
 	}
 	tx, err := d.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for _, name := range removed {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM sync_local_cache WHERE binding=? AND root_id=? AND path=?`, binding, rootID, name); err != nil {
+	const batchSize = 128
+	for names := range slices.Chunk(removed, batchSize) {
+		args := make([]any, 0, len(names)+2)
+		args = append(args, binding, rootID)
+		for _, name := range names {
+			args = append(args, name)
+		}
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(names)), ",")
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sync_local_cache WHERE binding=? AND root_id=? AND path IN (`+placeholders+`)`, args...); err != nil {
 			return err
 		}
 	}
-	const batchSize = 128
-	for start := 0; start < len(changed); start += batchSize {
-		names := changed[start:min(start+batchSize, len(changed))]
+	for names := range slices.Chunk(changed, batchSize) {
 		args := make([]any, 0, len(names)*7)
 		for _, name := range names {
 			f := current[name]
@@ -72,6 +108,11 @@ ON CONFLICT(binding,path) DO UPDATE SET root_id=excluded.root_id,size=excluded.s
 			return err
 		}
 	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO sync_local_state(binding,root_id,epoch,ready,verify) VALUES (?,?,?,1,0)
+ON CONFLICT(binding) DO UPDATE SET root_id=excluded.root_id,ready=1,verify=0 WHERE epoch=excluded.epoch`, binding, rootID, epoch)
+	if err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -79,15 +120,8 @@ func (f fileState) observation() projectindex.File {
 	return projectindex.File{Size: f.Size, MtimeNS: f.Mtime, SHA256: f.Hash, Stamp: f.Stamp}
 }
 
-func (e *Engine) scanLocal(ctx context.Context, binding, rootID string, root *os.Root, prior map[string]fileState,
+func (e *Engine) scanLocal(ctx context.Context, rootID string, root *os.Root, prior map[string]fileState,
 	touches map[string]bool, stage func(string)) (map[string]fileState, map[string]bool, error) {
-	if prior == nil {
-		var err error
-		prior, err = e.db.localIndex(ctx, binding, rootID)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
 	known, err := projectindex.Snapshot(ctx, e.db.db, rootID, selectedFile)
 	if err != nil {
 		return nil, nil, err
@@ -105,14 +139,7 @@ func (e *Engine) scanLocal(ctx context.Context, binding, rootID string, root *os
 	} else {
 		stage("Индексация файлов…")
 	}
-	files, dirs, err := scanFolderUsing(ctx, root, known)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := e.db.rememberFiles(ctx, binding, rootID, prior, files, true); err != nil {
-		return nil, nil, err
-	}
-	return files, dirs, nil
+	return scanFolderUsing(ctx, root, known)
 }
 
 func compareTouched(local, acknowledged map[string]fileState, touched map[string]bool) []batchChange {

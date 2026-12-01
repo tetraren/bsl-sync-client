@@ -31,7 +31,7 @@ var deviceName = regexp.MustCompile(`^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹�
 
 type Config struct {
 	Hub        string `json:"hub"`
-	HubVersion string `json:"-"`
+	HubVersion string `json:"hubVersion,omitempty"`
 	// The public OAuth parameters are cached to restore a session across restarts.
 	Issuer             string          `json:"issuer,omitempty"`
 	ClientID           string          `json:"clientId,omitempty"`
@@ -121,16 +121,41 @@ type batchChange struct {
 }
 
 type status struct {
-	Project                  string     `json:"project"`
-	Owner                    string     `json:"owner"`
-	Version                  string     `json:"version"`
-	Revision                 int64      `json:"revision"`
-	LastPlanID               string     `json:"lastPlanId"`
-	SyncState                string     `json:"syncState"`
-	IndexState               string     `json:"indexState"`
-	IndexedRevision          int64      `json:"indexedRevision"`
-	IndexedAt                *time.Time `json:"indexedAt"`
-	AnalyzerMemoryLimitBytes int64      `json:"analyzerMemoryLimitBytes,omitempty"`
+	Indexing                 bool           `json:"indexing,omitempty"`
+	IndexRetryAt             time.Time      `json:"indexRetryAt,omitzero"`
+	IndexFailures            []indexFailure `json:"indexFailures,omitempty"`
+	Project                  string         `json:"project"`
+	Owner                    string         `json:"owner"`
+	Version                  string         `json:"version"`
+	Revision                 int64          `json:"revision"`
+	LastPlanID               string         `json:"lastPlanId"`
+	SyncState                string         `json:"syncState"`
+	IndexState               string         `json:"indexState"`
+	IndexedRevision          int64          `json:"indexedRevision"`
+	PublishedRevision        int64          `json:"publishedRevision"`
+	PublicationState         string         `json:"publicationState"`
+	IndexedAt                *time.Time     `json:"indexedAt"`
+	AnalyzerMemoryLimitBytes int64          `json:"analyzerMemoryLimitBytes,omitempty"`
+}
+
+type indexFailure struct {
+	ID       int64     `json:"id"`
+	Revision int64     `json:"revision"`
+	At       time.Time `json:"at"`
+	Reason   string    `json:"reason"`
+}
+
+func (f indexFailure) message() string {
+	switch f.Reason {
+	case "out_of_memory":
+		return "BSL LS исчерпал память при индексации"
+	case "interrupted":
+		return "BSL LS перезапустился во время индексации"
+	case "timeout":
+		return "истекло время ожидания ответа BSL LS"
+	default:
+		return "BSL LS не завершил регистрацию рабочей папки"
+	}
 }
 
 type plan struct {
@@ -140,15 +165,38 @@ type plan struct {
 	BatchMaxFileBytes int64    `json:"batchMaxFileBytes,omitempty"`
 }
 
+func edtDescriptor(name string) bool {
+	return name == ".project" || name == ".settings/org.eclipse.core.resources.prefs"
+}
+
 func fileLimit(name string) int64 {
+	if edtDescriptor(name) || strings.EqualFold(name, "DT-INF/PROJECT.PMF") {
+		return maxXMLBytes
+	}
 	base := strings.ToLower(path.Base(name))
 	extension := path.Ext(base)
 	if strings.HasSuffix(strings.TrimSuffix(base, extension), ".dt") {
 		return 0
 	}
 	switch extension {
+	case "":
+		// EDT template payloads can contain extensionless images in _files.
+		parts := strings.Split(strings.ToLower(name), "/")
+		if len(parts) >= 7 && parts[0] == "src" {
+			for i := 1; i+3 < len(parts); i++ {
+				if parts[i] == "templates" && parts[i+2] == "_files" {
+					return maxXMLBytes
+				}
+			}
+		}
+		return 0
 	case ".bsl":
 		return maxModuleBytes
+	case ".mdo", ".form", ".cmi", ".cai", ".rights", ".dcss", ".dcs", ".dcssca", ".dcsat", ".xdto", ".schedule", ".mxlx", ".scheme", ".chart", ".aindex", ".wsdl", ".xsd", ".hpwa", ".style", ".scc", ".distr", ".htmldoc", ".addin", ".html", ".zip", ".png", ".txt", ".bin", ".svg", ".bmp", ".jpg", ".gif", ".ico":
+		if strings.HasPrefix(strings.ToLower(name), "src/") {
+			return maxXMLBytes
+		}
+		return 0
 	case ".xml":
 		switch base {
 		case "secrets.xml", "credentials.xml", "passwords.xml":
@@ -158,6 +206,13 @@ func fileLimit(name string) int64 {
 	default:
 		return 0
 	}
+}
+
+func skipSyncEntry(name string) bool {
+	if name == ".settings" || edtDescriptor(name) {
+		return false
+	}
+	return strings.HasPrefix(name, ".settings/") || skipDirectory(path.Base(name))
 }
 
 func skipDirectory(name string) bool {
@@ -175,6 +230,9 @@ func validFilePath(name string) bool {
 	if len(name) > 800 || !fs.ValidPath(name) || fileLimit(name) == 0 ||
 		strings.ContainsAny(name, `\:<>"|?*`) || strings.IndexFunc(name, unicode.IsControl) >= 0 {
 		return false
+	}
+	if edtDescriptor(name) {
+		return true
 	}
 	parts := strings.Split(name, "/")
 	if len(parts) > 40 {

@@ -76,7 +76,7 @@ func openFolder(folder string, identify folderIDFunc) (*os.Root, string, error) 
 }
 
 func selectedFile(name string) bool {
-	return fileLimit(name) != 0 && !strings.HasPrefix(path.Base(name), ".")
+	return fileLimit(name) != 0 && (!strings.HasPrefix(path.Base(name), ".") || edtDescriptor(name))
 }
 
 func scanFolder(ctx context.Context, root *os.Root) (map[string]fileState, map[string]bool, error) {
@@ -87,7 +87,7 @@ func scanFolderUsing(ctx context.Context, root *os.Root, known map[string]projec
 	files := make(map[string]fileState)
 	dirs := make(map[string]bool)
 	options := projectindex.ScanTreeOptions{
-		Skip:   func(name string) bool { return skipDirectory(path.Base(name)) },
+		Skip:   skipSyncEntry,
 		Select: selectedFile,
 		Directory: func(prefix string) error {
 			dir := strings.TrimSuffix(prefix, "/")
@@ -106,6 +106,9 @@ func scanFolderUsing(ctx context.Context, root *os.Root, known map[string]projec
 			}
 			return projectindex.ReadObserved(ctx, dir, leaf, info, buffer, nil)
 		},
+	}
+	if len(known) > 0 {
+		options.DirectoryWorkers = min(8, runtime.GOMAXPROCS(0))
 	}
 	err := projectindex.ScanTree(ctx, root, min(4, runtime.GOMAXPROCS(0)), options, func(name string, file projectindex.File) error {
 		files[name] = fileState{Size: file.Size, Mtime: file.MtimeNS, Hash: file.SHA256, Stamp: file.Stamp}
@@ -134,6 +137,9 @@ func readStableSize(ctx context.Context, root *os.Root, name string, expectedSiz
 		return fileState{}, err
 	}
 	if !before.Mode().IsRegular() || projectindex.IsLink(before) {
+		if expectedSize >= 0 {
+			return fileState{}, fmt.Errorf("вместо индексированного файла найден другой объект: %w", errUnstable)
+		}
 		return fileState{}, errors.New("ожидался обычный файл")
 	}
 	if expectedSize >= 0 && before.Size() != expectedSize {
@@ -188,6 +194,9 @@ func relativeEvent(folder, name string) string {
 	rel = filepath.ToSlash(rel)
 	if !fs.ValidPath(rel) {
 		return ""
+	}
+	if edtDescriptor(rel) || rel == ".settings" {
+		return rel
 	}
 	for _, part := range strings.Split(rel, "/") {
 		if rel != "." && skipDirectory(part) {

@@ -12,7 +12,7 @@ func TestScanOnlyPublishesSupportedFilesAndRejectsPartialResults(t *testing.T) {
 	dir := t.TempDir()
 	for name, data := range map[string]string{
 		"Module.bsl":        "Процедура Проба()\nКонецПроцедуры\n",
-		"Configuration.xml": "<Configuration/>",
+"Configuration.xml": "<Configuration/>",
 		"FullBackup.DT":     "1C dump fixture", "credentials.xml": "<secret/>",
 		"FullBackup.DT.xml": "double extension fixture",
 	} {
