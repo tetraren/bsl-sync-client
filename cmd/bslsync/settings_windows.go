@@ -170,8 +170,8 @@ func (a *application) openSettings() {
 						Layout: d.VBox{Margins: d.Margins{Left: 12, Top: 12, Right: 12, Bottom: 12}, Spacing: 10},
 						Children: []d.Widget{
 							d.GroupBox{Title: "Подключение", Layout: d.VBox{Spacing: 8}, Children: []d.Widget{
-								d.Label{Text: "Адрес BSL Hub (https://.../sync, можно оставить пустым)"},
-								d.LineEdit{AssignTo: &hubEdit, Text: a.config.Hub, CueBanner: "https://example.org/sync"},
+								d.Label{Text: "Адрес BSL Hub (https://<remote BSL server>/sync, можно оставить пустым)"},
+								d.LineEdit{AssignTo: &hubEdit, Text: a.config.Hub, CueBanner: "https://<remote BSL server>/sync"},
 								d.Label{Text: "Сессия: " + serverStatus},
 							}},
 							d.GroupBox{Title: "Синхронизация", Layout: d.HBox{Spacing: 8}, Children: []d.Widget{

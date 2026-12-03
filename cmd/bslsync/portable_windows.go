@@ -90,7 +90,7 @@ func saveFile(name string, data []byte) error {
 }
 
 func loadConfig(dir string) (syncclient.Config, error) {
-	config := syncclient.Config{Hub: "https://myvpn.mytunnel.org/sync"}
+	config := syncclient.Config{}
 	raw, err := os.ReadFile(filepath.Join(dir, "settings.json"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return config, nil
