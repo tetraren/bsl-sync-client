@@ -1,4 +1,8 @@
-param([string] $GoExecutable = 'go', [string] $OutputDirectory = (Join-Path $PSScriptRoot 'dist'))
+param(
+    [string] $GoExecutable = 'go',
+    [string] $OutputDirectory = (Join-Path $PSScriptRoot 'dist'),
+    [string] $RsrcExecutable = ''
+)
 
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath $PSScriptRoot
@@ -13,7 +17,11 @@ try {
     $env:GOARCH = 'amd64'
     $env:CGO_ENABLED = '0'
     $bslResourceOwned = $true
-    & $GoExecutable run github.com/akavel/rsrc@v0.10.2 -arch amd64 -manifest .\cmd\bslsync\app.manifest -ico .\cmd\bslsync\app.ico -o $bslManifest
+    if ($RsrcExecutable) {
+        & $RsrcExecutable -arch amd64 -manifest .\cmd\bslsync\app.manifest -ico .\cmd\bslsync\app.ico -o $bslManifest
+    } else {
+        & $GoExecutable run github.com/akavel/rsrc@v0.10.2 -arch amd64 -manifest .\cmd\bslsync\app.manifest -ico .\cmd\bslsync\app.ico -o $bslManifest
+    }
     if ($LASTEXITCODE -ne 0) { throw 'Could not embed the Windows manifest and icon.' }
     [void][IO.Directory]::CreateDirectory($OutputDirectory)
     & $GoExecutable build -mod=readonly -trimpath -ldflags '-H=windowsgui -s -w' -o (Join-Path $OutputDirectory 'BSLSyncClient.exe') .\cmd\bslsync

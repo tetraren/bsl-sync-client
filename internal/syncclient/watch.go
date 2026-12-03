@@ -133,9 +133,14 @@ func (s *changesSeen) take(ctx context.Context, db *Database, id string) (localI
 	if err != nil || s == nil {
 		return state, nil, false, err
 	}
+	paths, full := s.drainLocked()
+	return state, paths, full, nil
+}
+
+func (s *changesSeen) drainLocked() (map[string]bool, bool) {
 	paths, full := s.paths, s.full
 	s.paths, s.full, s.first = nil, false, time.Time{}
-	return state, paths, full, nil
+	return paths, full
 }
 
 func (s *changesSeen) listen(watcher *fsnotify.Watcher, folder string, onError func(error)) {

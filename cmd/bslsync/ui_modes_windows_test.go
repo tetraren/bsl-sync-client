@@ -1,0 +1,111 @@
+package main
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"bsl-sync-client/internal/syncclient"
+)
+
+func TestLocalOnlyRowHasNoOAuthNoise(t *testing.T) {
+	a := &application{
+		config: syncclient.Config{},
+		tasks:  make(map[string]*task),
+		progress: map[string]syncclient.Progress{},
+		localProgress: map[string]syncclient.ProjectStatus{
+			"11111111-1111-4111-8111-111111111111": {State: "ready", Documents: 12},
+		},
+	}
+	p := syncclient.Project{
+		Name:           "testbsl",
+		Folder:         `C:\Projects\TestBSL`,
+		LocalProjectID: "11111111-1111-4111-8111-111111111111",
+		EnableLocal:    true,
+		DisableRemote:  true,
+	}
+	row := a.buildRepoRow(p)
+	if row.Mode != "Локальный MCP" {
+		t.Fatalf("mode = %q", row.Mode)
+	}
+	if row.Status != "готов" {
+		t.Fatalf("status = %q, want %q", row.Status, "готов")
+	}
+	if strings.Contains(strings.ToLower(row.Status), "oauth") {
+		t.Fatalf("local-only row leaked OAuth status: %q", row.Status)
+	}
+}
+
+func TestValidateNewProjectModesAndDuplicates(t *testing.T) {
+	a := &application{
+		config: syncclient.Config{
+			Projects: []syncclient.Project{
+				{Name: "existing", Folder: `C:\Projects\Existing`, EnableLocal: true, DisableRemote: true, LocalProjectID: newLocalProjectID()},
+			},
+		},
+	}
+	if _, err := a.validateNewProject("demo", `C:\Projects\Demo`, false, false); err == nil {
+		t.Fatal("expected error when neither mode selected")
+	}
+	if _, err := a.validateNewProject("demo", `C:\Projects\Demo`, true, true); err == nil {
+		t.Fatal("expected error when both modes selected simultaneously")
+	}
+	if _, err := a.validateNewProject("existing", `C:\Projects\Other`, true, false); err == nil {
+		t.Fatal("expected error on duplicate name")
+	}
+	if _, err := a.validateNewProject("other", `C:\Projects\Existing`, true, false); err == nil {
+		t.Fatal("expected error on duplicate folder")
+	}
+	p, err := a.validateNewProject("demo", `C:\Projects\Demo`, true, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !p.EnableLocal || !p.DisableRemote || !syncclient.ValidLocalProjectID(p.LocalProjectID) {
+		t.Fatalf("unexpected project: %+v", p)
+	}
+}
+
+func TestFormatLocalIndexingProgress(t *testing.T) {
+	started := time.Now().Add(-65 * time.Second)
+	a := &application{localTrackers: map[string]*localEventTracker{}}
+	p := syncclient.Project{LocalProjectID: "11111111-1111-4111-8111-111111111111"}
+
+	cases := []struct {
+		name   string
+		status syncclient.ProjectStatus
+		want   string
+	}{
+		{"prepare", syncclient.ProjectStatus{State: "indexing", ProgressStage: "prepare", IndexingStartedAt: &started}, "подготовка индекса (1:05)"},
+		{"delta", syncclient.ProjectStatus{State: "indexing", ProgressStage: "delta"}, "обновление индекса"},
+		{"metadata", syncclient.ProjectStatus{State: "indexing", ProgressStage: "metadata", IndexingStartedAt: &started}, "метаданные 1С (1:05)"},
+		{"scan", syncclient.ProjectStatus{State: "indexing", ProgressStage: "scan"}, "поиск файлов"},
+		{"populate", syncclient.ProjectStatus{State: "indexing", ProgressStage: "populate", ProgressCurrent: 500, ProgressTotal: 1000}, "индексация: 500 / 1000 (50%)"},
+		{"finalize", syncclient.ProjectStatus{State: "indexing", ProgressStage: "finalize"}, "финализация индекса"},
+		{"fallback", syncclient.ProjectStatus{State: "indexing"}, "подготовка индекса…"},
+	}
+	for _, tc := range cases {
+		got := a.formatLocalIndexingProgress(p, tc.status)
+		if got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestVerifyOnStartupDefaultAndRuntimeConfig(t *testing.T) {
+	var cfg syncclient.Config
+	if cfg.VerifyOnStartup {
+		t.Fatal("VerifyOnStartup must default to false")
+	}
+	rcFalse := runtimeConfigFrom(`C:\app`, `C:\data`, cfg)
+	if rcFalse.VerifyOnStartup {
+		t.Fatal("expected RuntimeConfig.VerifyOnStartup=false by default")
+	}
+	cfg.VerifyOnStartup = true
+	rcTrue := runtimeConfigFrom(`C:\app`, `C:\data`, cfg)
+	if !rcTrue.VerifyOnStartup {
+		t.Fatal("expected RuntimeConfig.VerifyOnStartup=true when enabled")
+	}
+	if !sameRuntimeConfig(rcFalse, rcTrue) {
+		t.Fatal("changing VerifyOnStartup should not force a live local runtime restart")
+	}
+}

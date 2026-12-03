@@ -20,23 +20,45 @@ func (a *application) available() bool {
 
 func (a *application) commands(add bool) []menuCommand {
 	ready := a.available()
+	caps := a.detectLocalCapabilities()
 	if add {
+		unpackHint := "Распаковать конфигурацию или расширение в локальную папку и сразу подключить."
+		edtHint := "Распаковать CF/CFE, преобразовать в проект 1C:EDT через 1cedtcli и сразу подключить."
+		if !caps.UnpackAvailable {
+			unpackHint = "Недоступно: рядом с программой не найден bslunpack.exe."
+			edtHint = unpackHint
+		}
 		return []menuCommand{
-			{"Добавить папку...", "Выбрать существующую папку и подключить её к синхронизации с BSL Hub.", ready && a.config.Import == nil, a.add},
-			{"Добавить CF/CFE...", "Распаковать конфигурацию или расширение в локальную папку, затем предложить синхронизацию.", ready, a.importFile},
-			{"Добавить CF/CFE как проект EDT...", "Распаковать CF/CFE и преобразовать XML-выгрузку в проект 1C:EDT через 1cedtcli.", ready && a.config.Import == nil, func() { a.importContainer(true) }},
+			{"Добавить папку…", "Выбрать существующую папку, задать имя и режим работы (Локальный MCP / Сервер).", ready && a.config.Import == nil, a.add},
+			{"Добавить CF/CFE…", unpackHint, ready && caps.UnpackAvailable, a.importFile},
+			{"Добавить CF/CFE как проект EDT…", edtHint, ready && caps.UnpackAvailable && a.config.Import == nil, func() { a.importContainer(true) }},
 		}
 	}
 	i, _ := a.selected()
 	active := ready && i >= 0 && a.config.Projects[i].Removal == nil && a.config.Import == nil
-	canPack := active && !isEDTProject(a.config.Projects[i].Folder)
+	canPack := active && caps.UnpackAvailable && !isEDTProject(a.config.Projects[i].Folder)
+	removeHint := "Убрать репозиторий из списка. Локальные файлы на диске сохранятся."
+	if i >= 0 {
+		p := a.config.Projects[i]
+		if !p.DisableRemote {
+			removeHint = "Удалить серверную копию на BSL Hub и исключить репозиторий из списка. Локальные файлы сохранятся."
+		} else if p.EnableLocal {
+			removeHint = "Отключить локальный MCP для проекта и удалить служебный индекс. Исходные файлы сохранятся."
+		}
+	}
 	return []menuCommand{
-		{"Собрать в CF/CFE...", "Собрать конфигурацию или расширение из XML-репозитория. Сборку проекта EDT выполняет 1C:EDT.", canPack, a.packSelected},
+		{"Открыть папку в проводнике", "Открыть каталог исходников выбранного репозитория.", i >= 0, func() {
+			if idx, _ := a.selected(); idx >= 0 {
+				a.openFolderInExplorer(a.config.Projects[idx].Folder)
+			}
+		}},
+		{"Режим репозитория…", "Переключить репозиторий между локальным MCP и сервером BSL Hub.", active, a.editProjectModes},
+		{"Полная проверка изменений", "Сверить файлы с индексом и обновить состояние репозитория.", active, a.reindexSelected},
+		{"Переместить…", "Указать новую папку после переноса исходников на диске.", active, a.relocate},
 		{},
-		{"Полная проверка изменений в каталоге", "Сверить файлы с локальным индексом. Используйте, если исходники могли измениться, пока клиент был закрыт.", active, a.reindexSelected},
-		{"Переместить...", "Указать новую папку после переноса исходников. Имя репозитория и ревизия сохранятся.", active, a.relocate},
+		{"Собрать в CF/CFE…", "Собрать конфигурацию или расширение из XML-репозитория. Сборку проекта EDT выполняет 1C:EDT.", canPack, a.packSelected},
 		{},
-		{"Убрать...", "После подтверждения удалить серверную копию и исключить её из индекса. Локальные файлы сохранятся.", ready && i >= 0, a.remove},
+		{"Убрать…", removeHint, ready && i >= 0, a.remove},
 	}
 }
 
@@ -92,13 +114,13 @@ func (a *application) popup(add bool, x, y int32) {
 		if win.HMENU(l) == menu && id > 0 && id <= len(items) {
 			hint = items[id-1].hint
 		}
-		a.menuHint.SetText(hint)
+		a.setStatusHint(hint)
 	}
 	previousMenuProc = win.SetWindowLongPtr(owner, win.GWLP_WNDPROC, menuProc)
 	id := win.TrackPopupMenu(menu, win.TPM_RETURNCMD|win.TPM_RIGHTBUTTON, x, y, 0, owner, nil)
 	win.SetWindowLongPtr(owner, win.GWLP_WNDPROC, previousMenuProc)
 	activeMenuHint = nil
-	a.menuHint.SetText("")
+	a.setStatusHint("")
 	if id > 0 && int(id) <= len(items) && items[id-1].enabled {
 		items[id-1].run()
 	}
@@ -113,30 +135,18 @@ func (a *application) installContextMenu() {
 		if a.conversion != nil {
 			return 0
 		}
+		i, _ := a.selected()
+		if i < 0 {
+			return 0
+		}
 		pt := win.POINT{X: int32(win.GET_X_LPARAM(l)), Y: int32(win.GET_Y_LPARAM(l))}
-		keyboard := pt.X == -1 && pt.Y == -1
-		i := a.list.CurrentIndex()
-		if !keyboard {
-			win.ScreenToClient(hwnd, &pt)
-			hit := win.SendMessage(hwnd, win.LB_ITEMFROMPOINT, 0, uintptr(uint32(uint16(pt.X))|uint32(uint16(pt.Y))<<16))
-			if hit>>16 != 0 {
-				return 0
-			}
-			i = int(uint16(hit))
+		if pt.X == -1 && pt.Y == -1 {
+			var rect win.RECT
+			win.GetWindowRect(hwnd, &rect)
+			pt = win.POINT{X: rect.Left + 24, Y: rect.Top + 36}
 		}
-		var rect win.RECT
-		if i < 0 || i >= len(a.config.Projects) || int32(win.SendMessage(hwnd, win.LB_GETITEMRECT, uintptr(i), uintptr(unsafe.Pointer(&rect)))) == -1 {
-			return 0
-		}
-		if keyboard {
-			pt = win.POINT{X: rect.Left, Y: rect.Bottom}
-		} else if pt.Y < rect.Top || pt.Y >= rect.Bottom {
-			return 0
-		}
-		a.list.SetCurrentIndex(i)
-		win.ClientToScreen(hwnd, &pt)
 		a.popup(false, pt.X, pt.Y)
 		return 0
 	})
-	previous = win.SetWindowLongPtr(a.list.Handle(), win.GWLP_WNDPROC, proc)
+	previous = win.SetWindowLongPtr(a.table.Handle(), win.GWLP_WNDPROC, proc)
 }

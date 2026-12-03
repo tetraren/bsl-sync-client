@@ -102,6 +102,7 @@ func loadConfig(dir string) (syncclient.Config, error) {
 		return config, err
 	}
 	seen := make(map[string]bool)
+	localIDs := make(map[string]bool)
 	for _, project := range config.Projects {
 		if err := syncclient.ValidateProject(project); err != nil {
 			return config, err
@@ -110,6 +111,17 @@ func loadConfig(dir string) (syncclient.Config, error) {
 			return config, errors.New("в настройках повторяется имя проекта")
 		}
 		seen[project.Name] = true
+		if id := project.LocalProjectID; id != "" {
+			if localIDs[id] {
+				return config, errors.New("в настройках повторяется идентификатор локального проекта")
+			}
+			localIDs[id] = true
+		}
+	}
+	for _, id := range config.LocalRemovals {
+		if !syncclient.ValidLocalProjectID(id) {
+			return config, errors.New("в очереди отключения указан недопустимый идентификатор локального проекта")
+		}
 	}
 	return config, nil
 }

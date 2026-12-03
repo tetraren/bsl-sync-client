@@ -18,6 +18,15 @@ func (a *application) reindexSelected() {
 		return
 	}
 	project := a.config.Projects[index]
+	if project.EnableLocal && project.DisableRemote {
+		if err := a.db.RequestFullCheck(a.ctx, a.config, project); err != nil {
+			a.showError(err)
+			return
+		}
+		a.local.check(project.LocalProjectID)
+		a.recordEvent(time.Now(), "Полная проверка изменений ["+project.Name+"]")
+		return
+	}
 	if err := a.db.RequestFullCheck(a.ctx, a.config, project); err != nil {
 		a.showError(err)
 		return
@@ -39,7 +48,7 @@ func (a *application) reindexSelected() {
 		if a.ctx.Err() != nil {
 			return
 		}
-		a.window.Synchronize(func() {
+		a.runOnUI(func() {
 			a.reindexing = ""
 			a.startProject(project)
 			a.refreshList()
@@ -52,9 +61,18 @@ func (a *application) reindexSelected() {
 	})
 }
 
+func canonicalFolderKey(folder string) string {
+	clean := filepath.Clean(folder)
+	if resolved, err := syncclient.ResolveWindowsPath(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return clean
+}
+
 func (a *application) folderUsed(folder, except string) bool {
+	target := canonicalFolderKey(folder)
 	return slices.ContainsFunc(a.config.Projects, func(project syncclient.Project) bool {
-		return project.Name != except && strings.EqualFold(filepath.Clean(project.Folder), folder)
+		return project.Name != except && strings.EqualFold(canonicalFolderKey(project.Folder), target)
 	})
 }
 
@@ -101,6 +119,7 @@ func (a *application) relocate() {
 	a.progress[project.Name] = progress
 	a.recordEvent(time.Now(), fmt.Sprintf("Новая папка репозитория [%s] → %s", project.Name, next.Folder))
 	a.restartWorkers()
+	a.refreshLocalProjects()
 }
 
 // Active workers check their roots on startup. Check here if syncing is inactive.
@@ -121,7 +140,7 @@ func (a *application) checkInactiveFolders() {
 			if err == nil {
 				continue
 			}
-			a.window.Synchronize(func() {
+			a.runOnUI(func() {
 				if a.generation != generation {
 					return
 				}
@@ -146,7 +165,45 @@ func (a *application) remove() {
 		return
 	}
 	project := a.config.Projects[index]
-	message := fmt.Sprintf("Репозиторий «%s» будет исключён из индекса. Его копия на BSL Hub будет удалена целиком. Локальные файлы сохранятся.\r\n\r\nПродолжить?", project.Name)
+	if project.EnableLocal && project.DisableRemote {
+		if walk.MsgBox(a.window, title, fmt.Sprintf("Убрать локальный проект «%s» из MCP? Исходные файлы на диске сохранятся.", project.Name), walk.MsgBoxYesNo|walk.MsgBoxIconWarning|walk.MsgBoxDefButton2) != walk.DlgCmdYes {
+			return
+		}
+		next := a.config
+		next.Projects = slices.Delete(slices.Clone(next.Projects), index, index+1)
+		enqueueLocalRemoval(&next, project)
+		if err := saveConfig(a.dir, next); err != nil {
+			a.showError(err)
+			return
+		}
+		a.config = next
+		delete(a.progress, project.Name)
+		delete(a.localProgress, project.LocalProjectID)
+		delete(a.localTrackers, project.LocalProjectID)
+		a.refreshLocalProjects()
+		a.recordEvent(time.Now(), fmt.Sprintf("Локальный проект [%s] отключён", project.Name))
+		return
+	}
+	if !project.EnableLocal && project.DisableRemote {
+		if walk.MsgBox(a.window, title, fmt.Sprintf("Убрать «%s» из списка? Локальные файлы сохранятся.", project.Name), walk.MsgBoxYesNo|walk.MsgBoxIconWarning|walk.MsgBoxDefButton2) != walk.DlgCmdYes {
+			return
+		}
+		next := a.config
+		next.Projects = slices.Delete(slices.Clone(next.Projects), index, index+1)
+		if err := saveConfig(a.dir, next); err != nil {
+			a.showError(err)
+			return
+		}
+		a.config = next
+		delete(a.progress, project.Name)
+		a.refreshList()
+		a.recordEvent(time.Now(), fmt.Sprintf("Репозиторий [%s] убран из списка", project.Name))
+		return
+	}
+	message := fmt.Sprintf("Репозиторий «%s» будет исключён из списка. Его копия на BSL Hub будет удалена целиком. Локальные файлы сохранятся.\r\n\r\nПродолжить?", project.Name)
+	if project.EnableLocal {
+		message = fmt.Sprintf("Репозиторий «%s» будет отключён от локального MCP, а его копия на BSL Hub будет удалена целиком. Локальные файлы сохранятся.\r\n\r\nПродолжить?", project.Name)
+	}
 	if walk.MsgBox(a.window, title, message, walk.MsgBoxYesNo|walk.MsgBoxIconWarning|walk.MsgBoxDefButton2) != walk.DlgCmdYes {
 		return
 	}
@@ -178,7 +235,7 @@ func (a *application) attemptRemoval(project syncclient.Project, previous <-chan
 		if a.ctx.Err() != nil {
 			return
 		}
-		a.window.Synchronize(func() {
+		a.runOnUI(func() {
 			if err != nil {
 				a.finishRemoval(project, err)
 				return
@@ -192,7 +249,7 @@ func (a *application) attemptRemoval(project syncclient.Project, previous <-chan
 			a.operations.Go(func() {
 				err := syncclient.RemoveProject(a.ctx, config, auth, a.db, project)
 				if a.ctx.Err() == nil {
-					a.window.Synchronize(func() { a.finishRemoval(project, err) })
+					a.runOnUI(func() { a.finishRemoval(project, err) })
 				}
 			})
 		})
@@ -228,9 +285,12 @@ func (a *application) finishRemoval(project syncclient.Project, err error) {
 		next := a.config
 		index := a.projectIndex(project.Name)
 		next.Projects = slices.Delete(slices.Clone(next.Projects), index, index+1)
+		enqueueLocalRemoval(&next, project)
 		if err = saveConfig(a.dir, next); err == nil {
 			a.config = next
 			delete(a.progress, project.Name)
+			delete(a.localProgress, project.LocalProjectID)
+			delete(a.localTrackers, project.LocalProjectID)
 			a.recordEvent(time.Now(), fmt.Sprintf("Репозиторий [%s] убран из списка", project.Name))
 			if localOnly {
 				// The durable settings no longer schedule uploads or retries.
@@ -246,6 +306,7 @@ func (a *application) finishRemoval(project syncclient.Project, err error) {
 		err = nil
 	}
 	a.removing = ""
+	a.refreshLocalProjects()
 	if loginRequired {
 		a.signed = false
 		a.updateSession("BSL Hub: требуется повторный вход (OAuth)")

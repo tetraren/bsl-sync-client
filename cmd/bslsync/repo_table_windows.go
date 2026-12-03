@@ -1,0 +1,185 @@
+package main
+
+import (
+	"fmt"
+	"path/filepath"
+	"slices"
+
+	"bsl-sync-client/internal/syncclient"
+	"github.com/lxn/walk"
+)
+
+type repoRow struct {
+	ProjectName string // empty for an in-progress import row before registration
+	Display     string
+	Mode        string
+	Status      string
+	Index       string
+	Folder      string
+}
+
+type repoTableModel struct {
+	walk.TableModelBase
+	rows []repoRow
+}
+
+func (m *repoTableModel) RowCount() int {
+	return len(m.rows)
+}
+
+func (m *repoTableModel) Value(row, col int) any {
+	if row < 0 || row >= len(m.rows) {
+		return ""
+	}
+	item := m.rows[row]
+	switch col {
+	case 0:
+		return item.Display
+	case 1:
+		return item.Mode
+	case 2:
+		return item.Status
+	case 3:
+		return item.Index
+	default:
+		return ""
+	}
+}
+
+func (m *repoTableModel) setRows(rows []repoRow) bool {
+	if slices.Equal(m.rows, rows) {
+		return false
+	}
+	m.rows = rows
+	m.PublishRowsReset()
+	return true
+}
+
+func projectModeLabel(project syncclient.Project) string {
+	remote := !project.DisableRemote
+	switch {
+	case project.EnableLocal && remote:
+		return "Локальный + Сервер"
+	case project.EnableLocal:
+		return "Локальный MCP"
+	case remote:
+		return "Сервер"
+	default:
+		return "Отключён"
+	}
+}
+
+func (a *application) buildRepoRow(project syncclient.Project) repoRow {
+	row := repoRow{
+		ProjectName: project.Name,
+		Display:     project.Name,
+		Mode:        projectModeLabel(project),
+		Folder:      project.Folder,
+	}
+
+	var parts []string
+	remoteEnabled := !project.DisableRemote
+
+	switch {
+	case project.Name == a.removing:
+		parts = append(parts, "Удаление с BSL Hub…")
+	case project.Removal != nil:
+		parts = append(parts, "Удаление не завершено")
+	case project.Name == a.reindexing:
+		parts = append(parts, "Сверка локального индекса…")
+	case a.conversion != nil && project.Name == a.conversion.project:
+		parts = append(parts, a.conversion.stage)
+	case a.config.Import != nil || a.conversion != nil || a.config.Paused:
+		parts = append(parts, "На паузе")
+	default:
+		if project.EnableLocal {
+			if local := a.localMessage(project); local != "" {
+				if remoteEnabled {
+					parts = append(parts, "MCP: "+local)
+				} else {
+					parts = append(parts, local)
+				}
+			}
+		}
+		if remoteEnabled {
+			remoteMsg := a.remoteStatusMessage(project)
+			if remoteMsg != "" {
+				if project.EnableLocal {
+					parts = append(parts, "Сервер: "+remoteMsg)
+				} else {
+					parts = append(parts, remoteMsg)
+				}
+			}
+		}
+	}
+
+	if len(parts) == 0 {
+		row.Status = "Отключён"
+	} else {
+		row.Status = parts[0]
+		for _, p := range parts[1:] {
+			row.Status += "  ·  " + p
+		}
+	}
+
+	row.Index = a.projectIndexSummary(project)
+	return row
+}
+
+func (a *application) remoteStatusMessage(project syncclient.Project) string {
+	if job := a.tasks[project.Name]; job != nil {
+		return job.progress.Message
+	}
+	if a.progress[project.Name].FolderMissing {
+		return syncclient.ErrFolderNotFound.Error()
+	}
+	if syncclient.ValidateConnection(a.config) != nil {
+		return "сервер не настроен"
+	}
+	return "ожидает входа (OAuth)"
+}
+
+func (a *application) projectIndexSummary(project syncclient.Project) string {
+	var parts []string
+	if project.EnableLocal {
+		if st, ok := a.localProgress[project.LocalProjectID]; ok && st.IndexedAt != nil && !st.IndexedAt.IsZero() {
+			label := st.IndexedAt.Local().Format("15:04:05")
+			if st.Documents > 0 {
+				label = fmt.Sprintf("%s (%d мод.)", label, st.Documents)
+			}
+			parts = append(parts, label)
+		}
+	}
+	if !project.DisableRemote {
+		progress := a.progress[project.Name]
+		if progress.Revision > 0 {
+			label := fmt.Sprintf("рев. %d", progress.Revision)
+			if progress.IndexedAt != nil && !progress.IndexedAt.IsZero() {
+				label += " · " + progress.IndexedAt.Local().Format("02.01 15:04")
+			}
+			parts = append(parts, label)
+		}
+	}
+	if len(parts) == 0 {
+		return "—"
+	}
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	return parts[0] + " | " + parts[1]
+}
+
+func (a *application) buildConversionRow() repoRow {
+	name := a.conversion.project
+	if name == "" {
+		name = filepath.Base(a.conversion.folder)
+	}
+	return repoRow{
+		ProjectName: "",
+		Display:     name,
+		Mode:        "Импорт",
+		Status:      a.conversion.stage,
+		Index:       "—",
+		Folder:      a.conversion.folder,
+	}
+}

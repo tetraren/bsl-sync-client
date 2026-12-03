@@ -28,6 +28,7 @@ import (
 type conversion struct {
 	kind, project, folder, container, stage string
 	cache, overwrite                        bool
+	enableLocal, enableRemote               bool
 	edtCLI, edtBase, edtTemp                string
 	started                                 time.Time
 }
@@ -71,29 +72,48 @@ func (a *application) importContainer(asEDT bool) {
 		folder = marker.Folder
 	}
 	var dlg *walk.Dialog
-	var path, edtCLI, edtBase, edtTemp *walk.LineEdit
+	var path, nameEdit, edtCLI, edtBase, edtTemp *walk.LineEdit
+	var localCheck, remoteCheck *walk.CheckBox
 	var accept, cancel *walk.PushButton
+	modes := a.currentModesChoice()
+	binder := &autoNameBinder{}
 	op := &conversion{kind: "unpack", container: src, stage: "Подготовка к распаковке…", cache: !a.config.DisableUnpackCache}
 	caption, action := "Распаковать CF/CFE", "Распаковать"
-	hint := "Распаковать CF/CFE в указанную папку и предложить добавить её в список синхронизации."
+	hint := "Распаковать CF/CFE в указанную папку и сразу подключить репозиторий."
 	if asEDT {
 		op.kind = "edt"
 		caption, action = picker.Title, "Импортировать"
-		hint = "Создать проект EDT в указанной папке и предложить добавить его в список синхронизации."
+		hint = "Создать проект EDT в указанной папке и сразу подключить репозиторий."
 		folder += "-edt"
 	}
 	children := []d.Widget{
-		d.Label{Text: "Исходный файл"}, d.LineEdit{Text: src, ReadOnly: true, ToolTipText: src},
-		d.Label{Text: "Папка нового репозитория"}, d.Composite{Layout: d.HBox{MarginsZero: true}, Children: []d.Widget{
-			d.LineEdit{AssignTo: &path, Text: folder, ReadOnly: marker != nil},
-			d.PushButton{Text: "Обзор...", Enabled: marker == nil, ToolTipText: "Выбрать родительский каталог. Имя новой папки можно изменить в поле слева.", OnClicked: func() {
+		d.Label{Text: "Исходный файл"},
+		d.LineEdit{Text: src, ReadOnly: true, ToolTipText: src},
+		d.Label{Text: "Папка нового репозитория"},
+		d.Composite{Layout: d.HBox{MarginsZero: true}, Children: []d.Widget{
+			d.LineEdit{
+				AssignTo: &path,
+				Text:     folder,
+				ReadOnly: marker != nil,
+				OnTextChanged: func() {
+					binder.applyFolder(path.Text())
+				},
+			},
+			d.PushButton{Text: "Обзор…", Enabled: marker == nil, ToolTipText: "Выбрать родительский каталог. Имя новой папки можно изменить в поле слева.", OnClicked: func() {
 				parent, err := openDirectory(dlg.Handle())
 				if err != nil {
 					walk.MsgBox(dlg, title, err.Error(), walk.MsgBoxIconError)
 				} else if parent != "" {
-					path.SetText(filepath.Join(parent, filepath.Base(path.Text())))
+					_ = path.SetText(filepath.Join(parent, filepath.Base(path.Text())))
 				}
-			}}}},
+			}},
+		}},
+		d.Label{Text: "Имя репозитория"},
+		d.LineEdit{
+			AssignTo:    &nameEdit,
+			CueBanner:   "Заполняется автоматически из имени папки (a-z, 0-9, -, _)",
+			ToolTipText: "До 63 строчных латинских букв, цифр, дефисов или подчёркиваний.",
+		},
 	}
 	if asEDT {
 		owner := func() walk.Form { return dlg }
@@ -105,12 +125,42 @@ func (a *application) importContainer(asEDT bool) {
 		children = append(children, d.Label{Text: "Расположение временных файлов", ToolTipText: edtTempHint},
 			edtDirectoryField(owner, &edtTemp, a.config.EDTTempDir, edtTempHint, "%TEMP% (по умолчанию)"))
 	}
-	form := d.Dialog{AssignTo: &dlg, Title: caption, Icon: a.window.Icon(), MinSize: d.Size{Width: 560}, Layout: d.VBox{}, DefaultButton: &accept, CancelButton: &cancel,
+	children = append(children,
+		d.GroupBox{Title: "Подключить после распаковки", Layout: d.VBox{Spacing: 6}, Children: []d.Widget{
+			leftCheckBox(d.CheckBox{AssignTo: &localCheck, Text: modes.localLabel, Enabled: modes.localAvail, Checked: modes.defaultLoc}),
+			leftCheckBox(d.CheckBox{AssignTo: &remoteCheck, Text: modes.remoteLabel, Enabled: modes.remoteAvail, Checked: modes.defaultRem}),
+			d.Label{Text: "Если оба режима сняты, файлы будут только распакованы на диск."},
+		}},
+	)
+	form := d.Dialog{
+		AssignTo:      &dlg,
+		Title:         caption,
+		Icon:          a.window.Icon(),
+		MinSize:       d.Size{Width: 580},
+		Layout:        d.VBox{Margins: d.Margins{Left: 16, Top: 14, Right: 16, Bottom: 14}, Spacing: 10},
+		DefaultButton: &accept,
+		CancelButton:  &cancel,
 		Children: append(children,
-			d.Composite{Layout: d.HBox{MarginsZero: true}, Children: []d.Widget{d.HSpacer{},
-				d.PushButton{AssignTo: &accept, Text: action, ToolTipText: hint, OnClicked: func() {
+			d.Composite{Layout: d.HBox{MarginsZero: true}, Children: []d.Widget{
+				d.HSpacer{},
+				d.PushButton{AssignTo: &accept, Text: action, ToolTipText: hint, MinSize: d.Size{Width: 110}, OnClicked: func() {
 					op.started = time.Now()
 					op.folder = filepath.Clean(strings.TrimSpace(path.Text()))
+					op.enableLocal = localCheck.Checked()
+					op.enableRemote = remoteCheck.Checked()
+					if op.enableLocal || op.enableRemote {
+						chosenName := strings.TrimSpace(nameEdit.Text())
+						if chosenName == "" {
+							chosenName = syncclient.SuggestProjectName(op.folder)
+						}
+						if _, err := a.validateNewProject(chosenName, op.folder, op.enableLocal, op.enableRemote); err != nil {
+							walk.MsgBox(dlg, title, err.Error(), walk.MsgBoxIconWarning)
+							return
+						}
+						op.project = chosenName
+					} else {
+						op.project = ""
+					}
 					var err error
 					if asEDT {
 						err = a.prepareEDTImport(op, edtCLI, edtBase, edtTemp.Text())
@@ -123,14 +173,17 @@ func (a *application) importContainer(asEDT bool) {
 					}
 					dlg.Accept()
 				}},
-				d.PushButton{AssignTo: &cancel, Text: "Отмена", ToolTipText: "Закрыть окно без запуска импорта.", OnClicked: func() { dlg.Cancel() }}}}),
+				d.PushButton{AssignTo: &cancel, Text: "Отмена", ToolTipText: "Закрыть окно без запуска импорта.", MinSize: d.Size{Width: 96}, OnClicked: func() { dlg.Cancel() }},
+			}},
+		),
 	}
-	result, err := form.Run(a.window)
-	if err != nil {
+	if err := form.Create(a.window); err != nil {
 		a.showError(err)
 		return
 	}
-	if result == walk.DlgCmdOK {
+	bindExclusiveCheckBoxes(localCheck, remoteCheck)
+	binder.attach(nameEdit, folder)
+	if dlg.Run() == walk.DlgCmdOK {
 		a.startConversion(op)
 	}
 }
@@ -445,7 +498,7 @@ func (a *application) startConversion(op *conversion) {
 	a.operations.Go(func() {
 		stage := func(stage string) {
 			if label := conversionStages[stage]; label != "" && a.ctx.Err() == nil {
-				a.window.Synchronize(func() { op.stage = label + "…"; a.refreshList() })
+				a.runOnUI(func() { op.stage = label + "…"; a.refreshList() })
 			}
 		}
 		var timing *edtTiming
@@ -467,7 +520,7 @@ func (a *application) startConversion(op *conversion) {
 			return
 		}
 		settled := make(chan struct{})
-		a.window.Synchronize(func() {
+		a.runOnUI(func() {
 			a.conversion = nil
 			if err == nil && op.kind == "unpack" {
 				next := a.config
@@ -498,15 +551,23 @@ func (a *application) startConversion(op *conversion) {
 				return
 			}
 			if op.kind != "pack" {
-				message := "Распаковано в "
+				elapsed := syncclient.FormatDuration(time.Since(op.started))
+				message := fmt.Sprintf("Распаковано в %s за %s", op.folder, elapsed)
 				if op.kind == "edt" {
-					message = "Создан проект EDT в "
+					message = fmt.Sprintf("Создан проект EDT в %s за %s", op.folder, elapsed)
 				}
-				a.recordEvent(time.Now(), message+op.folder)
-				a.show()
-				a.addFolder(op.folder)
+				a.recordEvent(time.Now(), message)
+				if op.enableLocal || op.enableRemote {
+					project, err := a.validateNewProject(op.project, op.folder, op.enableLocal, op.enableRemote)
+					if err == nil {
+						err = a.registerProject(project)
+					}
+					if err != nil {
+						a.showError(err)
+					}
+				}
 			} else {
-				a.recordEvent(time.Now(), "Собрано в "+op.container)
+				a.recordEvent(time.Now(), fmt.Sprintf("Собрано в %s за %s", op.container, syncclient.FormatDuration(time.Since(op.started))))
 			}
 		})
 		select {

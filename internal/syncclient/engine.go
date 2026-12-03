@@ -149,6 +149,10 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 	last := Progress{Message: "Ожидание проверки"}
 	lastError := ""
 	lastStatusPoll := time.Now()
+	var remoteIndexing bool
+	var remoteIndexingRev int64
+	var remoteIndexingStarted time.Time
+	var lastReadyRev int64
 	publish := func(next Progress, err error) {
 		for _, f := range cache.remote.IndexFailures {
 			if f.ID <= cache.lastFailureID {
@@ -177,6 +181,7 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 				emit("%s", message)
 			}
 		} else if next.indexError != "" {
+			remoteIndexing = false
 			message := fmt.Sprintf("Ошибка индексации [%s]: %s", project.Name, next.indexError)
 			if message != lastError {
 				lastError = message
@@ -185,13 +190,43 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 				}
 				emit("%s", message)
 			}
+		} else if next.IndexState == "pending" && next.Revision > 0 {
+			if !remoteIndexing || next.Revision != remoteIndexingRev {
+				remoteIndexing = true
+				remoteIndexingRev = next.Revision
+				remoteIndexingStarted = time.Now()
+				emit("[%s] Сервер: начато индексирование ревизии %d", project.Name, next.Revision)
+			}
 		} else if next.IndexState == "ready" {
 			lastError = ""
+			if remoteIndexing && next.Revision > 0 {
+				completedAt := time.Now()
+				if next.IndexedAt != nil && !next.IndexedAt.IsZero() && !next.IndexedAt.Local().Before(remoteIndexingStarted) {
+					completedAt = next.IndexedAt.Local()
+				}
+				elapsed := completedAt.Sub(remoteIndexingStarted)
+				if event != nil {
+					event(completedAt, fmt.Sprintf("[%s] Сервер: индексирование ревизии %d завершено за %s", project.Name, next.Revision, FormatDuration(elapsed)))
+				}
+				remoteIndexing = false
+				lastReadyRev = next.Revision
+			} else if next.Revision > 0 {
+				if lastReadyRev > 0 && next.Revision > lastReadyRev {
+					completedAt := time.Now()
+					if next.IndexedAt != nil && !next.IndexedAt.IsZero() {
+						completedAt = next.IndexedAt.Local()
+					}
+					if event != nil {
+						event(completedAt, fmt.Sprintf("[%s] Сервер: индексирование ревизии %d завершено", project.Name, next.Revision))
+					}
+				}
+				lastReadyRev = next.Revision
+			}
 		}
 		last = next
 		report(next)
 	}
-	full, approval, failures := !recursive, "", 0
+	full, approval, failures := !recursive || e.config.VerifyOnStartup, "", 0
 	for {
 		select {
 		case <-ctx.Done():

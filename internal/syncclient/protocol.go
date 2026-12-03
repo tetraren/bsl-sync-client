@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -17,6 +18,10 @@ const (
 
 	DefaultCheckSeconds = 10
 	MaxCheckSeconds     = 3600
+	DefaultLocalPort    = 39500
+	MinLocalPort        = 1024
+	MaxLocalPort        = 65535
+	MaxLocalJavaCPUs    = 64
 
 	maxChanges     = 128
 	maxPlanBytes   = 128 << 20
@@ -25,6 +30,7 @@ const (
 )
 
 var projectName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+var javaHeapPattern = regexp.MustCompile(`^[1-9][0-9]{2,5}[mM]$|^[1-9][0-9]{0,2}[gG]$`)
 var fileDigest = regexp.MustCompile(`^[a-f0-9]{64}$`)
 var ownerID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var deviceName = regexp.MustCompile(`^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])$`)
@@ -36,10 +42,15 @@ type Config struct {
 	Issuer             string          `json:"issuer,omitempty"`
 	ClientID           string          `json:"clientId,omitempty"`
 	Projects           []Project       `json:"projects"`
+	LocalRemovals      []string        `json:"localRemovals,omitempty"`
 	CheckSeconds       int             `json:"checkSeconds,omitempty"`
+	LocalPort          int             `json:"localPort,omitempty"`
+	LocalJavaHeap      string          `json:"localJavaHeap,omitempty"`
+	LocalJavaCPUs      int             `json:"localJavaCpus,omitempty"`
 	EDTCLI             string          `json:"edtCli,omitempty"`
 	EDTTempDir         string          `json:"edtTempDir,omitempty"`
 	DisableUnpackCache bool            `json:"disableUnpackCache,omitempty"`
+	VerifyOnStartup    bool            `json:"verifyOnStartup,omitempty"`
 	Import             *ImportLocation `json:"import,omitempty"`
 	Paused             bool            `json:"paused,omitempty"`
 }
@@ -57,12 +68,124 @@ func (c Config) CheckInterval() time.Duration {
 	return time.Duration(c.CheckSeconds) * time.Second
 }
 
+func (c Config) EffectiveLocalPort() int {
+	if c.LocalPort < MinLocalPort || c.LocalPort > MaxLocalPort {
+		return DefaultLocalPort
+	}
+	return c.LocalPort
+}
+
+func (c Config) LocalHubAddress() string {
+	return "127.0.0.1:" + strconv.Itoa(c.EffectiveLocalPort())
+}
+
+func (c Config) LocalMCPURL() string {
+	return "http://" + c.LocalHubAddress() + "/mcp"
+}
+
+func ValidateLocalPort(port int) error {
+	if port < MinLocalPort || port > MaxLocalPort {
+		return errors.New("укажите локальный порт от 1024 до 65535")
+	}
+	return nil
+}
+
+func ValidateLocalHeap(heap string) error {
+	heap = strings.TrimSpace(heap)
+	if heap == "" {
+		return nil
+	}
+	if !javaHeapPattern.MatchString(heap) {
+		return errors.New("укажите память JVM в формате вроде 2400m, 4096m или 4g (либо оставьте пустым для авто)")
+	}
+	return nil
+}
+
+func ValidateLocalCPUs(cpus int) error {
+	if cpus < 0 || cpus > MaxLocalJavaCPUs {
+		return errors.New("укажите число потоков JVM от 0 (авто) до 64")
+	}
+	return nil
+}
+
+var cyrillicTranslit = map[rune]string{
+	'а': "a", 'б': "b", 'в': "v", 'г': "g", 'д': "d", 'е': "e", 'ё': "e",
+	'ж': "zh", 'з': "z", 'и': "i", 'й': "y", 'к': "k", 'л': "l", 'м': "m",
+	'н': "n", 'о': "o", 'п': "p", 'р': "r", 'с': "s", 'т': "t", 'у': "u",
+	'ф': "f", 'х': "h", 'ц': "ts", 'ч': "ch", 'ш': "sh", 'щ': "sch", 'ъ': "",
+	'ы': "y", 'ь': "", 'э': "e", 'ю': "yu", 'я': "ya",
+}
+
+// SuggestProjectName derives a valid BSL Hub / Local MCP project name from a folder path.
+func SuggestProjectName(folder string) string {
+	base := strings.TrimSpace(filepath.Base(filepath.Clean(strings.TrimSpace(folder))))
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return ""
+	}
+	var b strings.Builder
+	lastDash := false
+	for _, r := range strings.ToLower(base) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
+			b.WriteRune(r)
+			lastDash = false
+			continue
+		}
+		if tr, ok := cyrillicTranslit[r]; ok {
+			b.WriteString(tr)
+			if tr != "" {
+				lastDash = false
+			}
+			continue
+		}
+		if !lastDash && b.Len() > 0 {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	slug := strings.Trim(b.String(), "-_")
+	if len(slug) > 63 {
+		slug = strings.TrimRight(slug[:63], "-_")
+	}
+	if slug == "" || !projectName.MatchString(slug) {
+		return "project"
+	}
+	return slug
+}
+
+// FormatDuration formats indexing/conversion durations concisely in Russian.
+func FormatDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if d < time.Minute {
+		if d < 10*time.Second {
+			return strings.ReplaceAll(strconv.FormatFloat(d.Seconds(), 'f', 1, 64), ".", ",") + " с"
+		}
+		return strconv.Itoa(int(d.Round(time.Second)/time.Second)) + " с"
+	}
+	totalSeconds := int(d.Round(time.Second) / time.Second)
+	minutes := totalSeconds / 60
+	seconds := totalSeconds % 60
+	if minutes < 60 {
+		if seconds == 0 {
+			return strconv.Itoa(minutes) + " мин"
+		}
+		return strconv.Itoa(minutes) + " мин " + strconv.Itoa(seconds) + " с"
+	}
+	hours := minutes / 60
+	minutes = minutes % 60
+	return strconv.Itoa(hours) + " ч " + strconv.Itoa(minutes) + " мин " + strconv.Itoa(seconds) + " с"
+}
+
 type Project struct {
-	Registration string   `json:"registration,omitempty"`
-	Name         string   `json:"name"`
-	Folder       string   `json:"folder"`
-	FolderID     string   `json:"folderId,omitempty"`
-	Removal      *Removal `json:"removal,omitempty"`
+	Registration   string   `json:"registration,omitempty"`
+	Name           string   `json:"name"`
+	Folder         string   `json:"folder"`
+	FolderID       string   `json:"folderId,omitempty"`
+	Removal        *Removal `json:"removal,omitempty"`
+	LocalProjectID string   `json:"localProjectId,omitempty"`
+	EnableLocal    bool     `json:"enableLocal,omitempty"`
+	DisableRemote  bool     `json:"disableRemote,omitempty"`
 }
 
 type Removal struct {
@@ -78,8 +201,13 @@ func ValidateProject(p Project) error {
 	if !filepath.IsAbs(p.Folder) || filepath.Dir(filepath.Clean(p.Folder)) == filepath.Clean(p.Folder) {
 		return errors.New("выберите отдельную папку исходников")
 	}
+	if (p.EnableLocal || p.LocalProjectID != "") && !ValidLocalProjectID(p.LocalProjectID) {
+		return errors.New("в настройках указан недопустимый идентификатор локального проекта")
+	}
 	return nil
 }
+
+func ValidLocalProjectID(id string) bool { return ownerID.MatchString(id) }
 
 func httpsURL(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
