@@ -152,6 +152,9 @@ func (a api) request(ctx context.Context, method, endpoint, kind string, body []
 			return upstream
 		}
 		if method == http.MethodDelete && resp.StatusCode != http.StatusNoContent {
+			if resp.StatusCode == http.StatusAccepted {
+				return ErrRemovalInProgress
+			}
 			return &apiError{code: resp.StatusCode, detail: "Hub не подтвердил удаление"}
 		}
 		if result != nil {

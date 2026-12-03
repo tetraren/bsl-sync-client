@@ -15,7 +15,7 @@ type menuCommand struct {
 }
 
 func (a *application) available() bool {
-	return a.conversion == nil && a.reindexing == "" && a.removing == "" && !a.busy
+	return a.conversion == nil && a.reindexing == "" && !a.busy
 }
 
 func (a *application) commands(add bool) []menuCommand {
@@ -35,14 +35,23 @@ func (a *application) commands(add bool) []menuCommand {
 		}
 	}
 	i, _ := a.selected()
-	active := ready && i >= 0 && a.config.Projects[i].Removal == nil && a.config.Import == nil
+	removing := i >= 0 && a.isRemoving(a.config.Projects[i].Name)
+	active := ready && i >= 0 && a.config.Projects[i].Removal == nil && !removing && a.config.Import == nil
 	canPack := active && caps.UnpackAvailable && !isEDTProject(a.config.Projects[i].Folder)
+	removeLabel := "Убрать…"
 	removeHint := "Убрать репозиторий из списка. Локальные файлы на диске сохранятся."
 	if i >= 0 {
 		p := a.config.Projects[i]
-		if !p.DisableRemote {
+		switch {
+		case removing:
+			removeLabel = "Убрать только на клиенте…"
+			removeHint = "Удаление на сервере ещё выполняется. Убрать запись на клиенте сейчас."
+		case p.Removal != nil:
+			removeLabel = "Завершить удаление…"
+			removeHint = "Повторить удаление на сервере BSL Hub или удалить запись только на клиенте."
+		case !p.DisableRemote:
 			removeHint = "Удалить серверную копию на BSL Hub и исключить репозиторий из списка. Локальные файлы сохранятся."
-		} else if p.EnableLocal {
+		case p.EnableLocal:
 			removeHint = "Отключить локальный MCP для проекта и удалить служебный индекс. Исходные файлы сохранятся."
 		}
 	}
@@ -58,7 +67,7 @@ func (a *application) commands(add bool) []menuCommand {
 		{},
 		{"Собрать в CF/CFE…", "Собрать конфигурацию или расширение из XML-репозитория. Сборку проекта EDT выполняет 1C:EDT.", canPack, a.packSelected},
 		{},
-		{"Убрать…", removeHint, ready && i >= 0, a.remove},
+		{removeLabel, removeHint, ready && i >= 0, a.remove},
 	}
 }
 

@@ -142,3 +142,61 @@ func TestRemoteRowMatchesLocalStyle(t *testing.T) {
 		t.Fatalf("index = %q, want %q", row.Index, "11:37:36 (25779 мод.)")
 	}
 }
+
+func TestRemovalRowStatusesAndNonBlockingAvailability(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 15, 0, time.Local)
+	if got := formatRemovalStatus(&activeRemoval{startedAt: now.Add(-500 * time.Millisecond), inProgress: false}, now); got != "удаление из кэша сервера…" {
+		t.Fatalf("initial removal status = %q", got)
+	}
+	if got := formatRemovalStatus(&activeRemoval{startedAt: now.Add(-15 * time.Second), inProgress: true}, now); got != "удаление из кэша сервера (0:15)" {
+		t.Fatalf("elapsed removal status = %q", got)
+	}
+
+	ts := now.Add(-time.Minute)
+	deleting := syncclient.Project{
+		Name:    "erp-deleting",
+		Folder:  `C:\Projects\ERP`,
+		Removal: &syncclient.Removal{Hub: "https://example.org/sync", Version: "absent"},
+	}
+	failed := syncclient.Project{
+		Name:    "erp-failed",
+		Folder:  `C:\Projects\ERP2`,
+		Removal: &syncclient.Removal{Hub: "https://example.org/sync", Version: "absent"},
+	}
+	unsigned := syncclient.Project{
+		Name:    "erp-unsigned",
+		Folder:  `C:\Projects\ERP3`,
+		Removal: &syncclient.Removal{Hub: "https://example.org/sync", Version: "absent"},
+	}
+	a := &application{
+		signed: true,
+		config: syncclient.Config{
+			Hub:      "https://example.org/sync",
+			Projects: []syncclient.Project{deleting, failed, unsigned},
+		},
+		tasks: make(map[string]*task),
+		progress: map[string]syncclient.Progress{
+			"erp-deleting": {Message: "готов", IndexedAt: &ts, Documents: 25779},
+		},
+		removals: map[string]*activeRemoval{
+			"erp-deleting": {startedAt: time.Now(), inProgress: true},
+		},
+		removalErrors: map[string]string{
+			"erp-failed": "Hub: HTTP 500",
+		},
+	}
+
+	if !a.available() {
+		t.Fatal("background removal of one repository must not lock unrelated UI actions")
+	}
+	if row := a.buildRepoRow(deleting); row.Status != "удаление из кэша сервера…" || row.Index != "—" {
+		t.Fatalf("deleting row = %+v", row)
+	}
+	if row := a.buildRepoRow(failed); row.Status != "ошибка удаления с сервера" || row.Index != "—" {
+		t.Fatalf("failed row = %+v", row)
+	}
+	a.signed = false
+	if row := a.buildRepoRow(unsigned); row.Status != "удаление ожидает входа (OAuth)" || row.Index != "—" {
+		t.Fatalf("unsigned pending row = %+v", row)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"bsl-sync-client/internal/syncclient"
 	"github.com/lxn/walk"
@@ -81,10 +82,10 @@ func (a *application) buildRepoRow(project syncclient.Project) repoRow {
 	remoteEnabled := !project.DisableRemote
 
 	switch {
-	case project.Name == a.removing:
-		parts = append(parts, "Удаление с BSL Hub…")
+	case a.isRemoving(project.Name):
+		parts = append(parts, formatRemovalStatus(a.removals[project.Name], time.Now()))
 	case project.Removal != nil:
-		parts = append(parts, "Удаление не завершено")
+		parts = append(parts, a.pendingRemovalStatus(project.Name))
 	case project.Name == a.reindexing:
 		parts = append(parts, "Сверка локального индекса…")
 	case a.conversion != nil && project.Name == a.conversion.project:
@@ -145,7 +146,34 @@ func (a *application) remoteStatusMessage(project syncclient.Project) string {
 	return "ожидает входа (OAuth)"
 }
 
+func formatRemovalStatus(rem *activeRemoval, now time.Time) string {
+	if rem == nil {
+		return "удаление не завершено"
+	}
+	if rem.inProgress && !rem.startedAt.IsZero() {
+		elapsed := now.Sub(rem.startedAt)
+		if elapsed >= 2*time.Second {
+			totalSec := int(elapsed.Round(time.Second) / time.Second)
+			return fmt.Sprintf("удаление из кэша сервера (%d:%02d)", totalSec/60, totalSec%60)
+		}
+	}
+	return "удаление из кэша сервера…"
+}
+
+func (a *application) pendingRemovalStatus(name string) string {
+	if a.removalErrors != nil && a.removalErrors[name] != "" {
+		return "ошибка удаления с сервера"
+	}
+	if !a.signed {
+		return "удаление ожидает входа (OAuth)"
+	}
+	return "удаление не завершено"
+}
+
 func (a *application) projectIndexSummary(project syncclient.Project) string {
+	if a.isRemoving(project.Name) || project.Removal != nil {
+		return "—"
+	}
 	var parts []string
 	if project.EnableLocal {
 		if st, ok := a.localProgress[project.LocalProjectID]; ok && st.IndexedAt != nil && !st.IndexedAt.IsZero() {

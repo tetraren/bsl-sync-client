@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -10,11 +11,28 @@ import (
 
 	"bsl-sync-client/internal/syncclient"
 	"github.com/lxn/walk"
+	d "github.com/lxn/walk/declarative"
+)
+
+type activeRemoval struct {
+	cancel      context.CancelFunc
+	startedAt   time.Time
+	inProgress  bool
+	interactive bool
+	loggedStart bool
+}
+
+type removalErrorChoice int
+
+const (
+	removalChoiceCancel removalErrorChoice = iota
+	removalChoiceRetry
+	removalChoiceLocalOnly
 )
 
 func (a *application) reindexSelected() {
 	index, job := a.selected()
-	if index < 0 || !a.available() || a.config.Projects[index].Removal != nil {
+	if index < 0 || !a.available() || a.config.Projects[index].Removal != nil || a.isRemoving(a.config.Projects[index].Name) {
 		return
 	}
 	project := a.config.Projects[index]
@@ -89,7 +107,7 @@ func (a *application) saveProject(index int, project syncclient.Project) error {
 
 func (a *application) relocate() {
 	index, _ := a.selected()
-	if index < 0 || a.removing != "" || a.config.Projects[index].Removal != nil {
+	if index < 0 || a.isRemoving(a.config.Projects[index].Name) || a.config.Projects[index].Removal != nil {
 		return
 	}
 	project := a.config.Projects[index]
@@ -159,6 +177,45 @@ func (a *application) projectIndex(name string) int {
 	return slices.IndexFunc(a.config.Projects, func(project syncclient.Project) bool { return project.Name == name })
 }
 
+func (a *application) isRemoving(name string) bool {
+	return name != "" && a.removals != nil && a.removals[name] != nil
+}
+
+func (a *application) cancelRemoval(name string) {
+	if a.removals == nil {
+		return
+	}
+	if rem := a.removals[name]; rem != nil {
+		delete(a.removals, name)
+		rem.cancel()
+	}
+}
+
+func (a *application) cancelRemovals() {
+	if a.removals == nil {
+		return
+	}
+	for name, rem := range a.removals {
+		delete(a.removals, name)
+		rem.cancel()
+	}
+}
+
+func (a *application) resumePendingRemovals() {
+	if !a.signed || a.oauth == nil || a.config.Import != nil {
+		return
+	}
+	for _, project := range a.config.Projects {
+		if project.Removal == nil || project.DisableRemote || a.isRemoving(project.Name) {
+			continue
+		}
+		if project.Removal.Hub != a.config.Hub || project.Removal.Version == "" {
+			continue
+		}
+		a.startRemoval(project, nil, false)
+	}
+}
+
 func (a *application) remove() {
 	index, _ := a.selected()
 	if index < 0 || !a.available() {
@@ -200,6 +257,32 @@ func (a *application) remove() {
 		a.recordEvent(time.Now(), fmt.Sprintf("Репозиторий [%s] убран из списка", project.Name))
 		return
 	}
+	if a.isRemoving(project.Name) {
+		if a.confirmAbortInProgressRemoval(project) {
+			a.removeProjectLocalOnly(project, true)
+		}
+		return
+	}
+	if project.Removal != nil {
+		if !a.signed || a.oauth == nil {
+			if a.showRemovalErrorDialog(project, syncclient.ErrLoginRequired, false, true) == removalChoiceLocalOnly {
+				a.removeProjectLocalOnly(project, false)
+			}
+			return
+		}
+		if lastErr := a.removalErrors[project.Name]; lastErr != "" {
+			conflict := project.Removal.Version == ""
+			switch a.showRemovalErrorDialog(project, errors.New(lastErr), conflict, false) {
+			case removalChoiceRetry:
+				a.startRemoval(project, nil, true)
+			case removalChoiceLocalOnly:
+				a.removeProjectLocalOnly(project, false)
+			}
+			return
+		}
+		a.startRemoval(project, nil, true)
+		return
+	}
 	message := fmt.Sprintf("Репозиторий «%s» будет исключён из списка. Его копия на BSL Hub будет удалена целиком. Локальные файлы сохранятся.\r\n\r\nПродолжить?", project.Name)
 	if project.EnableLocal {
 		message = fmt.Sprintf("Репозиторий «%s» будет отключён от локального MCP, а его копия на BSL Hub будет удалена целиком. Локальные файлы сохранятся.\r\n\r\nПродолжить?", project.Name)
@@ -207,118 +290,361 @@ func (a *application) remove() {
 	if walk.MsgBox(a.window, title, message, walk.MsgBoxYesNo|walk.MsgBoxIconWarning|walk.MsgBoxDefButton2) != walk.DlgCmdYes {
 		return
 	}
-	a.removing = project.Name
 	previous := a.stopProject(project.Name)
-	a.updateConnectionControls()
-	a.refreshList()
-	a.attemptRemoval(project, previous)
+	a.startRemoval(project, previous, true)
 }
 
-func (a *application) attemptRemoval(project syncclient.Project, previous <-chan struct{}) {
+func (a *application) startRemoval(project syncclient.Project, previous <-chan struct{}, interactive bool) {
+	if a.removals == nil {
+		a.removals = make(map[string]*activeRemoval)
+	}
+	if a.removalErrors == nil {
+		a.removalErrors = make(map[string]string)
+	}
+	a.cancelRemoval(project.Name)
+	delete(a.removalErrors, project.Name)
+
+	remCtx, cancel := context.WithCancel(a.ctx)
+	rem := &activeRemoval{
+		cancel:      cancel,
+		startedAt:   time.Now(),
+		interactive: interactive,
+	}
+	a.removals[project.Name] = rem
+	if interactive {
+		rem.loggedStart = true
+		a.recordEvent(time.Now(), fmt.Sprintf("[%s] Сервер: удаление репозитория из кэша…", project.Name))
+	}
+	a.refreshList()
+
 	config, auth := a.config, a.oauth
 	signed := a.signed && auth != nil
 	a.operations.Go(func() {
+		handedOff := false
+		defer func() {
+			if !handedOff {
+				cancel()
+			}
+		}()
 		if previous != nil {
 			select {
 			case <-previous:
-			case <-a.ctx.Done():
+			case <-remCtx.Done():
 				return
 			}
 		}
 		var marker syncclient.Removal
 		var err error
 		if signed {
-			marker, err = syncclient.PrepareRemoval(a.ctx, config, auth, a.db, project)
+			marker, err = syncclient.PrepareRemoval(remCtx, config, auth, a.db, project)
 		} else {
 			err = syncclient.ErrLoginRequired
 		}
-		if a.ctx.Err() != nil {
+		if remCtx.Err() != nil {
 			return
 		}
 		a.runOnUI(func() {
+			if remCtx.Err() != nil || a.removals[project.Name] != rem {
+				return
+			}
 			if err != nil {
-				a.finishRemoval(project, err)
+				a.finishRemoval(project, rem, err)
 				return
 			}
-			project.Removal = &marker
-			// Persist before the request so a lost response or restart cannot restart uploads.
-			if err := a.saveProject(a.projectIndex(project.Name), project); err != nil {
-				a.finishRemoval(project, err)
+			index := a.projectIndex(project.Name)
+			if index < 0 {
+				delete(a.removals, project.Name)
 				return
 			}
-			a.operations.Go(func() {
-				err := syncclient.RemoveProject(a.ctx, config, auth, a.db, project)
-				if a.ctx.Err() == nil {
-					a.runOnUI(func() { a.finishRemoval(project, err) })
+			project = a.config.Projects[index]
+			if project.Removal == nil || *project.Removal != marker {
+				project.Removal = &marker
+				// Persist before the request so a lost response or restart cannot restart uploads.
+				if err := a.saveProject(index, project); err != nil {
+					a.finishRemoval(project, rem, err)
+					return
 				}
+			}
+			handedOff = true
+			a.operations.Go(func() {
+				defer cancel()
+				err := syncclient.RemoveProjectWithProgress(remCtx, config, auth, a.db, project, func(progress syncclient.RemovalProgress) {
+					if remCtx.Err() != nil {
+						return
+					}
+					a.runOnUI(func() {
+						if a.removals[project.Name] != rem {
+							return
+						}
+						if !rem.inProgress && !progress.StartedAt.IsZero() {
+							rem.startedAt = progress.StartedAt
+						}
+						rem.inProgress = progress.InProgress
+						if !rem.loggedStart {
+							rem.loggedStart = true
+							a.recordEvent(time.Now(), fmt.Sprintf("[%s] Сервер: удаление репозитория из кэша…", project.Name))
+						}
+						a.refreshList()
+					})
+				})
+				if remCtx.Err() != nil {
+					return
+				}
+				a.runOnUI(func() { a.finishRemoval(project, rem, err) })
 			})
 		})
 	})
 }
 
-func (a *application) finishRemoval(project syncclient.Project, err error) {
-	loginRequired := errors.Is(err, syncclient.ErrLoginRequired)
-	localOnly := false
-	if err != nil {
-		a.errors.Error("Не удалось убрать репозиторий", "project", project.Name, "error", syncclient.ErrorForLog(err))
-		a.recordEvent(time.Now(), fmt.Sprintf("Ошибка [%s]: %s", project.Name, err))
-		const options = walk.MsgBoxYesNo | walk.MsgBoxIconWarning | walk.MsgBoxDefButton2
-		question := "Повторить удаление на BSL Hub?"
-		conflict := project.Removal != nil && errors.Is(err, syncclient.ErrRemovalConflict)
-		if conflict {
-			question = "Запросить текущую версию репозитория на BSL Hub и повторить удаление?"
-		}
-		msg := fmt.Sprintf("Не удалось удалить «%s».\r\n%s\r\n\r\n%s", project.Name, err, question)
-		if walk.MsgBox(a.window, "Ошибка удаления", msg, options) == walk.DlgCmdYes {
-			if conflict {
-				marker := *project.Removal
-				marker.Version = ""
-				project.Removal = &marker
-			}
-			a.attemptRemoval(project, nil)
-			return
-		}
-		msg = fmt.Sprintf("BSL Hub не подтвердил удаление.\r\n\r\nУбрать «%s» из списка?", project.Name)
-		localOnly = walk.MsgBox(a.window, "Список репозиториев", msg, options) == walk.DlgCmdYes
+func (a *application) finishRemoval(project syncclient.Project, rem *activeRemoval, err error) {
+	if a.removals[project.Name] != rem {
+		return
 	}
-	if err == nil || localOnly {
-		next := a.config
+	delete(a.removals, project.Name)
+
+	if err == nil {
 		index := a.projectIndex(project.Name)
-		next.Projects = slices.Delete(slices.Clone(next.Projects), index, index+1)
-		enqueueLocalRemoval(&next, project)
-		if err = saveConfig(a.dir, next); err == nil {
-			a.config = next
-			delete(a.progress, project.Name)
-			delete(a.localProgress, project.LocalProjectID)
-			delete(a.localTrackers, project.LocalProjectID)
-			a.recordEvent(time.Now(), fmt.Sprintf("Репозиторий [%s] убран из списка", project.Name))
-			if localOnly {
-				// The durable settings no longer schedule uploads or retries.
-				err = a.db.ForgetProject(a.ctx, a.config, project)
+		if index >= 0 {
+			next := a.config
+			next.Projects = slices.Delete(slices.Clone(next.Projects), index, index+1)
+			enqueueLocalRemoval(&next, project)
+			if saveErr := saveConfig(a.dir, next); saveErr != nil {
+				a.showError(saveErr)
+				a.refreshList()
+				return
 			}
+			a.config = next
 		}
-	} else if project.Removal != nil && errors.Is(err, syncclient.ErrRemovalConflict) {
-		marker := *project.Removal
-		marker.Version = ""
-		project.Removal = &marker
-		err = a.saveProject(a.projectIndex(project.Name), project)
-	} else {
-		err = nil
-	}
-	a.removing = ""
-	a.refreshLocalProjects()
-	if loginRequired {
-		a.signed = false
-		a.updateSession("BSL Hub: требуется повторный вход (OAuth)")
-		a.restartWorkers()
-	} else {
-		a.updateConnectionControls()
-		if index := a.projectIndex(project.Name); index >= 0 {
-			a.startProject(a.config.Projects[index])
+		delete(a.progress, project.Name)
+		delete(a.localProgress, project.LocalProjectID)
+		delete(a.localTrackers, project.LocalProjectID)
+		delete(a.removalErrors, project.Name)
+		if elapsed := time.Since(rem.startedAt); elapsed >= 2*time.Second {
+			a.recordEvent(time.Now(), fmt.Sprintf("[%s] Сервер: репозиторий удалён за %s", project.Name, syncclient.FormatDuration(elapsed)))
+		} else {
+			a.recordEvent(time.Now(), fmt.Sprintf("[%s] Сервер: репозиторий удалён", project.Name))
+		}
+		if a.local != nil {
+			a.refreshLocalProjects()
 		}
 		a.refreshList()
+		return
 	}
-	if err != nil {
+
+	loginRequired := errors.Is(err, syncclient.ErrLoginRequired)
+	conflict := project.Removal != nil && errors.Is(err, syncclient.ErrRemovalConflict)
+	a.errors.Error("Не удалось удалить репозиторий на сервере", "project", project.Name, "error", syncclient.ErrorForLog(err))
+	a.recordEvent(time.Now(), fmt.Sprintf("Ошибка [%s]: не удалось удалить на сервере — %s", project.Name, err))
+	if a.removalErrors == nil {
+		a.removalErrors = make(map[string]string)
+	}
+	a.removalErrors[project.Name] = err.Error()
+
+	if conflict {
+		if index := a.projectIndex(project.Name); index >= 0 && a.config.Projects[index].Removal != nil {
+			updated := a.config.Projects[index]
+			marker := *updated.Removal
+			marker.Version = ""
+			updated.Removal = &marker
+			if saveErr := a.saveProject(index, updated); saveErr != nil {
+				a.errors.Error("Не удалось обновить маркер удаления", "project", project.Name, "error", saveErr)
+			} else {
+				project = updated
+			}
+		}
+	}
+
+	if loginRequired {
+		a.signed = false
+		a.updateSession("Сервер BSL Hub: требуется повторный вход (OAuth)")
+		a.restartWorkers()
+	} else {
+		a.refreshList()
+	}
+
+	if !rem.interactive {
+		return
+	}
+	if a.window != nil && !a.window.Visible() {
+		a.show()
+	}
+	switch a.showRemovalErrorDialog(project, err, conflict, loginRequired) {
+	case removalChoiceRetry:
+		if index := a.projectIndex(project.Name); index >= 0 {
+			a.startRemoval(a.config.Projects[index], nil, true)
+		}
+	case removalChoiceLocalOnly:
+		a.removeProjectLocalOnly(project, false)
+	case removalChoiceCancel:
+		if index := a.projectIndex(project.Name); index >= 0 && a.config.Projects[index].Removal == nil {
+			delete(a.removalErrors, project.Name)
+			a.startProject(a.config.Projects[index])
+			a.refreshList()
+		}
+	}
+}
+
+func (a *application) removeProjectLocalOnly(project syncclient.Project, serverStillDeleting bool) {
+	a.cancelRemoval(project.Name)
+	index := a.projectIndex(project.Name)
+	if index < 0 {
+		return
+	}
+	current := a.config.Projects[index]
+	next := a.config
+	next.Projects = slices.Delete(slices.Clone(next.Projects), index, index+1)
+	enqueueLocalRemoval(&next, current)
+	if err := saveConfig(a.dir, next); err != nil {
 		a.showError(err)
+		return
 	}
+	a.config = next
+	delete(a.progress, current.Name)
+	delete(a.localProgress, current.LocalProjectID)
+	delete(a.localTrackers, current.LocalProjectID)
+	delete(a.removalErrors, current.Name)
+
+	forgetErr := a.db.ForgetProject(a.ctx, a.config, current)
+	if serverStillDeleting {
+		a.recordEvent(time.Now(), fmt.Sprintf("[%s] Сервер: запись удалена только на клиенте (удаление на сервере продолжается в фоне)", current.Name))
+	} else {
+		a.recordEvent(time.Now(), fmt.Sprintf("[%s] Сервер: запись удалена только на клиенте (очистите копию на сервере вручную)", current.Name))
+	}
+	if a.local != nil {
+		a.refreshLocalProjects()
+	}
+	a.refreshList()
+	if forgetErr != nil {
+		a.showError(forgetErr)
+	}
+}
+
+func (a *application) confirmAbortInProgressRemoval(project syncclient.Project) bool {
+	var dialog *walk.Dialog
+	var removeLocal, keepWaiting *walk.PushButton
+	confirmed := false
+	prompt := d.Dialog{
+		AssignTo:      &dialog,
+		Title:         "Удаление репозитория",
+		Icon:          a.window.Icon(),
+		MinSize:       d.Size{Width: 480},
+		Layout:        d.VBox{Margins: d.Margins{Left: 16, Top: 14, Right: 16, Bottom: 14}, Spacing: 10},
+		DefaultButton: &keepWaiting,
+		CancelButton:  &keepWaiting,
+		Children: []d.Widget{
+			d.TextLabel{
+				Text:    fmt.Sprintf("Удаление «%s» из кэша сервера ещё выполняется.", project.Name),
+				MinSize: d.Size{Width: 440},
+			},
+			d.TextLabel{
+				Text:    "Убрать запись из клиента сейчас? Сервер продолжит очистку в фоне; при необходимости копию на сервере можно почистить вручную.",
+				MinSize: d.Size{Width: 440},
+			},
+			d.Composite{Layout: d.HBox{MarginsZero: true, Spacing: 8}, Children: []d.Widget{
+				d.HSpacer{},
+				d.PushButton{
+					AssignTo: &removeLocal,
+					Text:     "Удалить только на клиенте",
+					MinSize:  d.Size{Width: 170},
+					OnClicked: func() {
+						confirmed = true
+						dialog.Accept()
+					},
+				},
+				d.PushButton{
+					AssignTo:  &keepWaiting,
+					Text:      "Продолжить ожидание",
+					MinSize:   d.Size{Width: 150},
+					OnClicked: func() { dialog.Cancel() },
+				},
+			}},
+		},
+	}
+	if _, err := prompt.Run(a.window); err != nil {
+		a.showError(err)
+		return false
+	}
+	return confirmed
+}
+
+func (a *application) showRemovalErrorDialog(project syncclient.Project, err error, conflict, loginRequired bool) removalErrorChoice {
+	var dialog *walk.Dialog
+	var retryBtn, localBtn, cancelBtn *walk.PushButton
+	choice := removalChoiceCancel
+
+	detail := err.Error()
+	if loginRequired {
+		detail = "требуется вход на сервер BSL Hub (OAuth)"
+	}
+	hint := "Вы можете повторить попытку или удалить запись только на клиенте (копию на сервере в этом случае потребуется очистить вручную)."
+	if loginRequired {
+		hint = "Вы можете выполнить вход в BSL Hub и повторить удаление позже, либо удалить запись только на клиенте (копию на сервере потребуется очистить вручную)."
+	} else if conflict {
+		hint = "Версия репозитория на сервере изменилась. Можно запросить актуальную версию и повторить удаление, либо удалить запись только на клиенте (очистив копию на сервере вручную)."
+	}
+
+	buttons := []d.Widget{d.HSpacer{}}
+	if !loginRequired {
+		buttons = append(buttons, d.PushButton{
+			AssignTo: &retryBtn,
+			Text:     "Повторить",
+			MinSize:  d.Size{Width: 100},
+			OnClicked: func() {
+				choice = removalChoiceRetry
+				dialog.Accept()
+			},
+		})
+	}
+	buttons = append(buttons,
+		d.PushButton{
+			AssignTo: &localBtn,
+			Text:     "Удалить только на клиенте",
+			MinSize:  d.Size{Width: 175},
+			OnClicked: func() {
+				choice = removalChoiceLocalOnly
+				dialog.Accept()
+			},
+		},
+		d.PushButton{
+			AssignTo:  &cancelBtn,
+			Text:      "Отмена",
+			MinSize:   d.Size{Width: 92},
+			OnClicked: func() { dialog.Cancel() },
+		},
+	)
+
+	defaultBtn := &cancelBtn
+	if !loginRequired {
+		defaultBtn = &retryBtn
+	}
+
+	prompt := d.Dialog{
+		AssignTo:      &dialog,
+		Title:         "Ошибка удаления репозитория",
+		Icon:          a.window.Icon(),
+		MinSize:       d.Size{Width: 500},
+		Layout:        d.VBox{Margins: d.Margins{Left: 16, Top: 14, Right: 16, Bottom: 14}, Spacing: 10},
+		DefaultButton: defaultBtn,
+		CancelButton:  &cancelBtn,
+		Children: []d.Widget{
+			d.TextLabel{
+				Text:    fmt.Sprintf("Не удалось удалить «%s» на сервере BSL Hub.", project.Name),
+				MinSize: d.Size{Width: 460},
+			},
+			d.TextLabel{
+				Text:    "Причина: " + detail,
+				MinSize: d.Size{Width: 460},
+			},
+			d.TextLabel{
+				Text:    hint,
+				MinSize: d.Size{Width: 460},
+			},
+			d.Composite{Layout: d.HBox{MarginsZero: true, Spacing: 8}, Children: buttons},
+		},
+	}
+	if _, runErr := prompt.Run(a.window); runErr != nil {
+		a.errors.Error("Не удалось показать диалог ошибки удаления", "error", runErr)
+		return removalChoiceCancel
+	}
+	return choice
 }

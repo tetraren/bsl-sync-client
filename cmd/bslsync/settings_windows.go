@@ -327,6 +327,7 @@ func (a *application) applySettings(hub string, seconds, localPort int, localHea
 	}
 	a.config = next
 	if hubChanged {
+		a.cancelRemovals()
 		a.loadProgress()
 		if hub == "" {
 			a.recordEvent(time.Now(), "Адрес BSL Hub очищен (серверный режим отключён)")
@@ -335,6 +336,7 @@ func (a *application) applySettings(hub string, seconds, localPort int, localHea
 		}
 		a.restoreSession()
 		a.restartWorkers()
+		a.resumePendingRemovals()
 	} else if intervalChanged {
 		a.restartWorkers()
 	}

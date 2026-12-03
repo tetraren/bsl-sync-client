@@ -56,14 +56,15 @@ type application struct {
 	cancelAuth  context.CancelFunc
 	operations  sync.WaitGroup
 
-	tasks       map[string]*task
-	generation  int
-	workers     *projectWorkers
-	workersDone <-chan struct{}
-	removing    string
-	reindexing  string
-	progress    map[string]syncclient.Progress
-	model       *repoTableModel
+	tasks         map[string]*task
+	generation    int
+	workers       *projectWorkers
+	workersDone   <-chan struct{}
+	removals      map[string]*activeRemoval
+	removalErrors map[string]string
+	reindexing    string
+	progress      map[string]syncclient.Progress
+	model         *repoTableModel
 
 	window                          *walk.MainWindow
 	tray                            *walk.NotifyIcon
@@ -144,14 +145,16 @@ func run(startInTray bool) (runErr error) {
 	}
 	defer icon.Dispose()
 	a := &application{
-		ctx:    ctx,
-		stop:   stop,
-		dir:    dir,
-		exe:    exe,
-		config: config,
-		db:     db,
-		errors: logger,
-		model:  &repoTableModel{},
+		ctx:           ctx,
+		stop:          stop,
+		dir:           dir,
+		exe:           exe,
+		config:        config,
+		db:            db,
+		errors:        logger,
+		removals:      make(map[string]*activeRemoval),
+		removalErrors: make(map[string]string),
+		model:         &repoTableModel{},
 	}
 	if err := a.createWindow(icon); err != nil {
 		return err
@@ -167,6 +170,7 @@ func run(startInTray bool) (runErr error) {
 	a.updateLocalHeader()
 	a.updatePauseButton()
 	a.restartWorkers()
+	a.resumePendingRemovals()
 	a.checkInactiveFolders()
 	if !startInTray {
 		a.show()
@@ -224,6 +228,7 @@ func (a *application) beginShutdown() {
 	if a.cancelAuth != nil {
 		a.cancelAuth()
 	}
+	a.cancelRemovals()
 	if a.local != nil {
 		a.local.signal()
 	}
@@ -648,13 +653,10 @@ func (a *application) updateSession(message string) {
 }
 
 func (a *application) updateConnectionControls() {
-	a.sign.SetEnabled(a.removing == "" && a.conversion == nil)
+	a.sign.SetEnabled(a.conversion == nil)
 }
 
 func (a *application) toggleSignIn() {
-	if a.removing != "" {
-		return
-	}
 	if a.busy {
 		if a.cancelAuth != nil {
 			a.cancelAuth()
@@ -675,6 +677,7 @@ func (a *application) toggleSignIn() {
 		_ = a.session.SetText("Сервер BSL Hub: подключение…")
 	} else {
 		_ = a.session.SetText("Сервер BSL Hub: завершение сеанса…")
+		a.cancelRemovals()
 		a.signed = false
 		a.restartWorkers()
 	}
@@ -742,6 +745,9 @@ func (a *application) toggleSignIn() {
 			}
 			a.updateSession(message)
 			a.restartWorkers()
+			if a.signed {
+				a.resumePendingRemovals()
+			}
 		})
 	})
 }
@@ -781,7 +787,7 @@ func (a *application) restartWorkers() {
 
 func (a *application) startProject(project syncclient.Project) {
 	workers := a.workers
-	if workers == nil || project.DisableRemote || project.Removal != nil || project.Name == a.removing || project.Name == a.reindexing || a.tasks[project.Name] != nil {
+	if workers == nil || project.DisableRemote || project.Removal != nil || a.isRemoving(project.Name) || project.Name == a.reindexing || a.tasks[project.Name] != nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(workers.ctx)
@@ -938,6 +944,9 @@ func (a *application) showSelection() {
 	canCheck := job != nil && a.conversion == nil
 	if index >= 0 && a.config.Projects[index].EnableLocal && !a.config.Paused && a.conversion == nil {
 		canCheck = true
+	}
+	if index >= 0 && (a.config.Projects[index].Removal != nil || a.isRemoving(a.config.Projects[index].Name)) {
+		canCheck = false
 	}
 	a.check.SetEnabled(canCheck)
 	a.check.SetToolTipText("Проверить выбранный репозиторий вне очереди и обновить индекс.")

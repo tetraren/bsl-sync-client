@@ -548,7 +548,7 @@ func enqueueLocalRemoval(config *syncclient.Config, project syncclient.Project) 
 
 func (a *application) editProjectModes() {
 	index, _ := a.selected()
-	if index < 0 || !a.available() || a.config.Projects[index].Removal != nil {
+	if index < 0 || !a.available() || a.config.Projects[index].Removal != nil || a.isRemoving(a.config.Projects[index].Name) {
 		return
 	}
 	project := a.config.Projects[index]
