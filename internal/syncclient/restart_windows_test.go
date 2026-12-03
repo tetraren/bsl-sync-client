@@ -313,7 +313,7 @@ func TestRestartReusesLocalIndexAndResumesOriginalPlan(t *testing.T) {
 	if err != nil || progress.Revision != 3 {
 		t.Fatalf("resume: %+v, %v", progress, err)
 	}
-	if slices.Contains(messages, "Подготовка локального индекса…") || !slices.Contains(messages, "Выгрузка на BSL Hub [1/4]") {
+	if slices.Contains(messages, "Подготовка локального индекса…") || !slices.Contains(messages, "отправка: 1 / 4 (25%)") {
 		t.Fatalf("wrong startup progress: %v", messages)
 	}
 	// Reading handlers have returned by here; stop the server before inspecting

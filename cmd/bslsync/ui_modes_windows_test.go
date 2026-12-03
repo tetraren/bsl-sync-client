@@ -109,3 +109,36 @@ func TestVerifyOnStartupDefaultAndRuntimeConfig(t *testing.T) {
 		t.Fatal("changing VerifyOnStartup should not force a live local runtime restart")
 	}
 }
+
+func TestRemoteRowMatchesLocalStyle(t *testing.T) {
+	ts := time.Date(2026, 12, 3, 11, 37, 36, 0, time.Local)
+	p := syncclient.Project{Name: "erp-srv", Folder: `C:\Projects\ERP`}
+	a := &application{
+		config: syncclient.Config{Hub: "https://example.org/sync", Projects: []syncclient.Project{p}},
+		tasks: map[string]*task{
+			"erp-srv": {progress: syncclient.Progress{
+				Message:    "готов",
+				Revision:   826,
+				IndexState: "ready",
+				IndexedAt:  &ts,
+				Documents:  25779,
+			}},
+		},
+		progress: map[string]syncclient.Progress{
+			"erp-srv": {
+				Message:    "готов",
+				Revision:   826,
+				IndexState: "ready",
+				IndexedAt:  &ts,
+				Documents:  25779,
+			},
+		},
+	}
+	row := a.buildRepoRow(p)
+	if row.Status != "готов" {
+		t.Fatalf("status = %q, want %q", row.Status, "готов")
+	}
+	if row.Index != "11:37:36 (25779 мод.)" {
+		t.Fatalf("index = %q, want %q", row.Index, "11:37:36 (25779 мод.)")
+	}
+}

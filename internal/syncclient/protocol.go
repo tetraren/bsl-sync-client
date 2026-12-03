@@ -2,6 +2,7 @@ package syncclient
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"net/url"
 	"path"
@@ -177,6 +178,37 @@ func FormatDuration(d time.Duration) string {
 	return strconv.Itoa(hours) + " ч " + strconv.Itoa(minutes) + " мин " + strconv.Itoa(seconds) + " с"
 }
 
+// FormatIndexingStage formats live indexing stages consistently for both Local MCP and Server modes.
+func FormatIndexingStage(stage string, current, total int, started time.Time) string {
+	elapsedStr := ""
+	if !started.IsZero() {
+		d := max(time.Duration(0), time.Since(started)).Round(time.Second)
+		totalSec := int(d / time.Second)
+		elapsedStr = fmt.Sprintf(" (%d:%02d)", totalSec/60, totalSec%60)
+	}
+	switch stage {
+	case "prepare":
+		return "подготовка индекса" + elapsedStr
+	case "delta":
+		return "обновление индекса" + elapsedStr
+	case "metadata":
+		return "метаданные 1С" + elapsedStr
+	case "scan":
+		return "поиск файлов" + elapsedStr
+	case "populate":
+		if total > 0 {
+			cur := min(current, total)
+			pct := cur * 100 / total
+			return fmt.Sprintf("индексация: %d / %d (%d%%)%s", cur, total, pct, elapsedStr)
+		}
+		return "индексация: разбор модулей" + elapsedStr
+	case "finalize":
+		return "финализация индекса" + elapsedStr
+	default:
+		return "подготовка индекса…" + elapsedStr
+	}
+}
+
 type Project struct {
 	Registration   string   `json:"registration,omitempty"`
 	Name           string   `json:"name"`
@@ -260,10 +292,18 @@ type status struct {
 	SyncState                string         `json:"syncState"`
 	IndexState               string         `json:"indexState"`
 	IndexedRevision          int64          `json:"indexedRevision"`
-	PublishedRevision        int64          `json:"publishedRevision"`
-	PublicationState         string         `json:"publicationState"`
-	IndexedAt                *time.Time     `json:"indexedAt"`
-	AnalyzerMemoryLimitBytes int64          `json:"analyzerMemoryLimitBytes,omitempty"`
+	PublishedRevision        int64      `json:"publishedRevision"`
+	PublicationState         string     `json:"publicationState"`
+	IndexedAt                *time.Time `json:"indexedAt"`
+	IndexingStartedAt        *time.Time `json:"indexingStartedAt,omitempty"`
+	LastBuildKind            string     `json:"lastBuildKind,omitempty"`
+	LastBuildDurationMs      int64      `json:"lastBuildDurationMs,omitempty"`
+	Documents                int        `json:"documents,omitempty"`
+	DocumentsRead            int        `json:"documentsRead,omitempty"`
+	ProgressStage            string     `json:"progressStage,omitempty"`
+	ProgressCurrent          int        `json:"progressCurrent,omitempty"`
+	ProgressTotal            int        `json:"progressTotal,omitempty"`
+	AnalyzerMemoryLimitBytes int64      `json:"analyzerMemoryLimitBytes,omitempty"`
 }
 
 type indexFailure struct {

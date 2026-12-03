@@ -790,7 +790,7 @@ func (a *application) startProject(project syncclient.Project) {
 		checks:   make(chan syncclient.Check, 1),
 		cancel:   cancel,
 		done:     make(chan struct{}),
-		progress: syncclient.Progress{Message: "Ожидание проверки"},
+		progress: syncclient.Progress{Message: "ожидание проверки"},
 	}
 	a.tasks[project.Name] = job
 	paused := a.config.Paused

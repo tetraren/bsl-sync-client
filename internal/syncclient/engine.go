@@ -23,15 +23,24 @@ import (
 )
 
 type Progress struct {
-	Message       string
-	Revision      int64
-	IndexState    string
-	IndexedAt     *time.Time
-	DeleteCount   int
-	Confirmation  string
-	LoginRequired bool
-	FolderMissing bool
-	indexError    string
+	Message             string
+	Revision            int64
+	IndexState          string
+	IndexedAt           *time.Time
+	IndexingStartedAt   *time.Time
+	LastBuildKind       string
+	LastBuildDurationMs int64
+	Documents           int
+	DocumentsRead       int
+	ProgressStage       string
+	ProgressCurrent     int
+	ProgressTotal       int
+	Indexing            bool
+	DeleteCount         int
+	Confirmation        string
+	LoginRequired       bool
+	FolderMissing       bool
+	indexError          string
 }
 
 type Check struct{ Confirm string }
@@ -138,6 +147,8 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 	defer periodic.Stop()
 	indexPoll := time.NewTicker(interval)
 	defer indexPoll.Stop()
+	fastPoll := time.NewTicker(time.Second)
+	defer fastPoll.Stop()
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	due := timer.C
@@ -146,7 +157,7 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 		due = timer.C
 	}
 	cache := scanState{notes: notes}
-	last := Progress{Message: "Ожидание проверки"}
+	last := Progress{Message: "ожидание проверки"}
 	lastError := ""
 	lastStatusPoll := time.Now()
 	var remoteIndexing bool
@@ -161,20 +172,20 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 			cache.lastFailureID = f.ID
 			detail := f.message()
 			if event != nil {
-				event(f.At.Local(), fmt.Sprintf("Ошибка индексации [%s], ревизия %d, сбой №%d: %s", project.Name, f.Revision, f.ID, detail))
+				event(f.At.Local(), fmt.Sprintf("[%s] Сервер: ошибка индексации (%s)", project.Name, detail))
 			}
 			if e.logger != nil {
 				e.logger.Error("Сбой индексации на BSL Hub", "project", project.Name, "revision", f.Revision, "id", f.ID, "detail", detail)
 			}
 		}
 		if err != nil {
-			next.Message = err.Error()
+			next.Message = "ошибка: " + err.Error()
 			next.LoginRequired = errors.Is(err, ErrLoginRequired)
 			next.FolderMissing = errors.Is(err, ErrFolderNotFound)
 			if next.FolderMissing {
 				next.DeleteCount, next.Confirmation = 0, ""
 			}
-			message := fmt.Sprintf("Ошибка [%s]: %s", project.Name, next.Message)
+			message := fmt.Sprintf("Ошибка [%s]: %s", project.Name, err.Error())
 			if message != lastError {
 				lastError = message
 				e.logFailure(project.Name, "Ошибка синхронизации", err)
@@ -182,7 +193,7 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 			}
 		} else if next.indexError != "" {
 			remoteIndexing = false
-			message := fmt.Sprintf("Ошибка индексации [%s]: %s", project.Name, next.indexError)
+			message := fmt.Sprintf("[%s] Сервер: ошибка индексации (%s)", project.Name, next.indexError)
 			if message != lastError {
 				lastError = message
 				if e.logger != nil {
@@ -195,7 +206,10 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 				remoteIndexing = true
 				remoteIndexingRev = next.Revision
 				remoteIndexingStarted = time.Now()
-				emit("[%s] Сервер: начато индексирование ревизии %d", project.Name, next.Revision)
+				if next.IndexingStartedAt != nil && !next.IndexingStartedAt.IsZero() {
+					remoteIndexingStarted = next.IndexingStartedAt.Local()
+				}
+				emit("[%s] Сервер: начато индексирование", project.Name)
 			}
 		} else if next.IndexState == "ready" {
 			lastError = ""
@@ -204,9 +218,14 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 				if next.IndexedAt != nil && !next.IndexedAt.IsZero() && !next.IndexedAt.Local().Before(remoteIndexingStarted) {
 					completedAt = next.IndexedAt.Local()
 				}
-				elapsed := completedAt.Sub(remoteIndexingStarted)
+				var elapsed time.Duration
+				if next.LastBuildDurationMs > 0 {
+					elapsed = time.Duration(next.LastBuildDurationMs) * time.Millisecond
+				} else {
+					elapsed = completedAt.Sub(remoteIndexingStarted)
+				}
 				if event != nil {
-					event(completedAt, fmt.Sprintf("[%s] Сервер: индексирование ревизии %d завершено за %s", project.Name, next.Revision, FormatDuration(elapsed)))
+					event(completedAt, formatRemoteReadyEvent(project.Name, next, elapsed, true))
 				}
 				remoteIndexing = false
 				lastReadyRev = next.Revision
@@ -216,8 +235,12 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 					if next.IndexedAt != nil && !next.IndexedAt.IsZero() {
 						completedAt = next.IndexedAt.Local()
 					}
+					var elapsed time.Duration
+					if next.LastBuildDurationMs > 0 {
+						elapsed = time.Duration(next.LastBuildDurationMs) * time.Millisecond
+					}
 					if event != nil {
-						event(completedAt, fmt.Sprintf("[%s] Сервер: индексирование ревизии %d завершено", project.Name, next.Revision))
+						event(completedAt, formatRemoteReadyEvent(project.Name, next, elapsed, elapsed > 0))
 					}
 				}
 				lastReadyRev = next.Revision
@@ -255,9 +278,19 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 			}
 			full = true
 			schedule(0)
+		case now := <-fastPoll.C:
+			if due != nil || !needsFastIndexPoll(cache.remote) {
+				continue
+			}
+			lastStatusPoll = now
+			next, err := e.pollIndex(ctx, project, &cache, last)
+			if ctx.Err() != nil {
+				return
+			}
+			publish(next, err)
 		case now := <-indexPoll.C:
 			checkReady := cache.remote.IndexState == "ready" && now.Sub(lastStatusPoll) >= max(2*time.Minute, interval)
-			if due != nil || (!needsIndexStatus(cache.remote) && !checkReady) {
+			if due != nil || needsFastIndexPoll(cache.remote) || (!needsIndexStatus(cache.remote) && !checkReady) {
 				continue
 			}
 			lastStatusPoll = now
@@ -475,13 +508,9 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 	e.observeStatus(ctx, id, cache, remote)
 	synchronized := 0
 	var traffic uploadStats
-	bulk := false
 	defer func() {
 		if synchronized > 0 {
-			emit("Синхронизировано [%s] %d %s", project.Name, synchronized, filesWord(synchronized))
-		}
-		if bulk && traffic.batches.Load()+traffic.singles.Load() > 0 {
-			emit("Загрузки [%s] — пакетных %d, пофайловых %d", project.Name, traffic.batches.Load(), traffic.singles.Load())
+			emit("[%s] Сервер: отправлено файлов: %d", project.Name, synchronized)
 		}
 	}()
 	if state.revision != previousRevision {
@@ -497,7 +526,7 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 		}
 	}
 	if len(updates) > 0 && (state.revision == 0 || len(updates) > 100) {
-		emit("Начало синхронизации [%s] %d %s...", project.Name, len(updates), filesWord(len(updates)))
+		emit("[%s] Сервер: отправка файлов (%d)…", project.Name, len(updates))
 	}
 	// Keep the state derived from local deletions while refreshing the remote summary.
 	withStatus := func(remote status) Progress {
@@ -512,16 +541,6 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 			totalFiles++
 		}
 	}
-	bulk = totalFiles > 1
-	if bulk {
-		// Report the protocol negotiated by the first nonempty plan in the series.
-		traffic.onPlan = func(p plan) {
-			traffic.onPlan = nil
-			if !p.BatchUpload {
-				emit("Режим передачи [%s] — Hub не объявил поддержку пакетов, файлы отправляются по одному", project.Name)
-			}
-		}
-	}
 	if totalFiles > 0 {
 		if cache.startup {
 			traffic.files.Store(int64(len(cache.files) - totalFiles))
@@ -529,7 +548,8 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 		}
 		base := progress
 		showUpload := func(count int64) {
-			showStage(base, fmt.Sprintf("Выгрузка на BSL Hub [%d/%d]", count, totalFiles))
+			pct := int(min(count, int64(totalFiles)) * 100 / int64(totalFiles))
+			showStage(base, fmt.Sprintf("отправка: %d / %d (%d%%)", count, totalFiles, pct))
 		}
 		showUpload(traffic.files.Load())
 		if report != nil {
@@ -537,7 +557,7 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 			defer stop()
 		}
 	} else if len(updates) > 0 {
-		showStage(progress, "Удаление файлов на BSL Hub…")
+		showStage(progress, "удаление файлов на сервере…")
 	}
 	updates, pendingLength := resumePlan(updates, state.pending)
 	for len(updates) > 0 {
@@ -634,6 +654,42 @@ func needsIndexStatus(remote status) bool {
 	return false
 }
 
+func needsFastIndexPoll(remote status) bool {
+	if remote.Revision <= 0 {
+		return false
+	}
+	if remote.PublicationState != "" && remote.PublicationState != "ready" && remote.PublicationState != "publication_error" {
+		return true
+	}
+	switch remote.IndexState {
+	case "pending", "waiting_memory":
+		return true
+	}
+	return false
+}
+
+func formatRemoteReadyEvent(project string, p Progress, elapsed time.Duration, withDuration bool) string {
+	action := "индексирование завершено"
+	switch p.LastBuildKind {
+	case "full":
+		action = "холодное индексирование завершено"
+	case "restore":
+		action = "индекс восстановлен из кэша"
+	case "delta":
+		action = "обновление индекса завершено"
+	}
+	detail := ""
+	if p.LastBuildKind == "delta" && p.DocumentsRead > 0 {
+		detail = fmt.Sprintf(" (обновлено модулей: %d)", p.DocumentsRead)
+	} else if p.Documents > 0 {
+		detail = fmt.Sprintf(" (модулей: %d)", p.Documents)
+	}
+	if withDuration {
+		return fmt.Sprintf("[%s] Сервер: %s за %s%s", project, action, FormatDuration(elapsed), detail)
+	}
+	return fmt.Sprintf("[%s] Сервер: %s%s", project, action, detail)
+}
+
 func (e *Engine) pollIndex(ctx context.Context, project Project, cache *scanState, progress Progress) (Progress, error) {
 	release, err := e.db.exchangeGuard(ctx)
 	if err != nil {
@@ -655,74 +711,84 @@ func (e *Engine) pollIndex(ctx context.Context, project Project, cache *scanStat
 
 func progressFrom(remote status) Progress {
 	issue := indexIssue(remote)
-	message := "Синхронизировано"
+	message := "готов"
 	if remote.Revision == 0 {
-		message = "Файлы ещё не опубликованы"
+		message = "ожидание файлов"
 	}
 	switch remote.IndexState {
 	case "unknown":
-		message = "Ожидается проверка индекса на BSL Hub"
+		message = "проверка индекса…"
 	case "pending":
-		message = "Файлы отправлены, индекс обновляется"
-		if remote.Indexing {
-			message = fmt.Sprintf("BSL LS индексирует ревизию %d", remote.Revision)
+		if remote.Indexing || remote.ProgressStage != "" {
+			var started time.Time
+			if remote.IndexingStartedAt != nil && !remote.IndexingStartedAt.IsZero() {
+				started = remote.IndexingStartedAt.Local()
+			}
+			message = FormatIndexingStage(remote.ProgressStage, remote.ProgressCurrent, remote.ProgressTotal, started)
+		} else {
+			message = "подготовка индекса…"
 		}
 	case "error", "waiting_memory", "insufficient_memory", "index_interrupted":
-		message = "Файлы отправлены, " + issue
+		message = issue
 		if !remote.IndexRetryAt.IsZero() && len(remote.IndexFailures) > 0 {
 			f := remote.IndexFailures[len(remote.IndexFailures)-1]
-			message = fmt.Sprintf("%s. Следующая попытка с %s", f.message(), remote.IndexRetryAt.Local().Format("15:04:05"))
+			message = fmt.Sprintf("ошибка: %s (повтор в %s)", f.message(), remote.IndexRetryAt.Local().Format("15:04:05"))
 			issue = ""
 		}
 		if remote.IndexState == "waiting_memory" {
 			issue = ""
 		}
 	case "metrics_unavailable":
-		message = "Файлы отправлены, Hub ожидает подтверждение от BSL LS"
+		message = "ожидание анализатора…"
 	case "evicted":
-		message = "Файлы отправлены, индекс выгружен до следующего запроса анализа"
+		message = "готов (в кэше)"
 	}
-	if remote.PublicationState != "" && remote.Revision > 0 {
-		showCounts := remote.IndexState == "pending" || remote.IndexState == "waiting_memory"
+	if remote.PublicationState != "" && remote.PublicationState != "ready" && remote.Revision > 0 {
 		switch remote.PublicationState {
-		case "pending":
-			message = "Ожидается публикация файлов"
-			showCounts = true
-		case "publishing", "recovering":
-			message = "Hub записывает файлы в рабочую папку"
-			showCounts = true
+		case "pending", "publishing", "recovering":
+			message = "публикация файлов…"
 		case "waiting_workspace":
-			message = "Для публикации Hub ожидает освобождения рабочей папки BSL LS"
-			showCounts = true
+			message = "ожидание освобождения индекса…"
 		case "publication_error":
-			message = "Ошибка записи файлов в рабочую папку"
-			showCounts = false
-		}
-		if showCounts {
-			message += fmt.Sprintf(" (принято %d, опубликовано %d, индексировано %d)", remote.Revision, remote.PublishedRevision, remote.IndexedRevision)
+			message = "ошибка публикации файлов"
 		}
 	}
-	return Progress{Message: message, Revision: remote.Revision, IndexState: remote.IndexState, IndexedAt: remote.IndexedAt, indexError: issue}
+	return Progress{
+		Message:             message,
+		Revision:            remote.Revision,
+		IndexState:          remote.IndexState,
+		IndexedAt:           remote.IndexedAt,
+		IndexingStartedAt:   remote.IndexingStartedAt,
+		LastBuildKind:       remote.LastBuildKind,
+		LastBuildDurationMs: remote.LastBuildDurationMs,
+		Documents:           remote.Documents,
+		DocumentsRead:       remote.DocumentsRead,
+		ProgressStage:       remote.ProgressStage,
+		ProgressCurrent:     remote.ProgressCurrent,
+		ProgressTotal:       remote.ProgressTotal,
+		Indexing:            remote.Indexing,
+		indexError:          issue,
+	}
 }
 
 func indexIssue(remote status) string {
 	var issue string
 	switch remote.IndexState {
 	case "error":
-		issue = "BSL LS не завершил индексацию"
+		issue = "ошибка индексации"
 	case "waiting_memory":
-		issue = "BSL LS ожидает свободной памяти для индексации"
+		issue = "ожидание памяти"
 	case "insufficient_memory":
-		issue = "для индексации в BSL LS недостаточно памяти"
+		issue = "недостаточно памяти"
 	case "index_interrupted":
-		issue = "BSL LS перезапустился во время индексации"
+		issue = "перезапуск анализатора…"
 	default:
 		return ""
 	}
 	if remote.AnalyzerMemoryLimitBytes > 0 {
 		const gib = 1 << 30
 		limit := strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.2f", float64(remote.AnalyzerMemoryLimitBytes)/gib), "0"), ".")
-		issue += " (лимит контейнера " + strings.ReplaceAll(limit, ".", ",") + " ГиБ)"
+		issue += " (лимит " + strings.ReplaceAll(limit, ".", ",") + " ГиБ)"
 	}
 	return issue
 }

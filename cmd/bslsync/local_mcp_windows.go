@@ -521,33 +521,7 @@ func (a *application) formatLocalIndexingProgress(project syncclient.Project, st
 	} else if tr := a.localTrackers[project.LocalProjectID]; tr != nil && !tr.startedAt.IsZero() {
 		started = tr.startedAt
 	}
-	elapsedStr := ""
-	if !started.IsZero() {
-		d := max(time.Duration(0), time.Since(started)).Round(time.Second)
-		totalSec := int(d / time.Second)
-		elapsedStr = fmt.Sprintf(" (%d:%02d)", totalSec/60, totalSec%60)
-	}
-	switch status.ProgressStage {
-	case "prepare":
-		return "подготовка индекса" + elapsedStr
-	case "delta":
-		return "обновление индекса" + elapsedStr
-	case "metadata":
-		return "метаданные 1С" + elapsedStr
-	case "scan":
-		return "поиск файлов" + elapsedStr
-	case "populate":
-		if status.ProgressTotal > 0 {
-			cur := min(status.ProgressCurrent, status.ProgressTotal)
-			pct := cur * 100 / status.ProgressTotal
-			return fmt.Sprintf("индексация: %d / %d (%d%%)%s", cur, status.ProgressTotal, pct, elapsedStr)
-		}
-		return "индексация: разбор модулей" + elapsedStr
-	case "finalize":
-		return "финализация индекса" + elapsedStr
-	default:
-		return "подготовка индекса…" + elapsedStr
-	}
+	return syncclient.FormatIndexingStage(status.ProgressStage, status.ProgressCurrent, status.ProgressTotal, started)
 }
 
 func withProjectModes(project syncclient.Project, local, remote bool) syncclient.Project {

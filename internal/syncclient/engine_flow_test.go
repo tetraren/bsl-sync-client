@@ -27,35 +27,39 @@ func TestIndexBudgetStatusKeepsAcceptedRevision(t *testing.T) {
 	for _, state := range []string{"unknown", "waiting_memory", "insufficient_memory", "metrics_unavailable", "index_interrupted", "evicted"} {
 		s := status{Revision: 2, IndexedRevision: 1, IndexState: state}
 		p := progressFrom(s)
-		if !needsIndexStatus(s) || p.Message == "" || p.Message == "Синхронизировано" || p.Revision != 2 || p.IndexState != state {
+		if !needsIndexStatus(s) || p.Message == "" || p.Message == "готов" || p.Revision != 2 || p.IndexState != state {
 			t.Errorf("unexpected client status for %q: %+v", state, p)
 		}
 	}
 }
 
 func TestProgressShowsPublicationAndIndexSeparately(t *testing.T) {
-	ready := status{Revision: 698, PublishedRevision: 698, IndexedRevision: 698, PublicationState: "ready", IndexState: "ready"}
-	if p := progressFrom(ready); p.Message != "Синхронизировано" || p.Revision != 698 {
+	ready := status{Revision: 698, PublishedRevision: 698, IndexedRevision: 698, PublicationState: "ready", IndexState: "ready", Documents: 25789}
+	if p := progressFrom(ready); p.Message != "готов" || p.Revision != 698 || p.Documents != 25789 {
 		t.Fatalf("unexpected completed status: %+v", p)
 	}
 	s := status{Revision: 698, PublishedRevision: 202, IndexedRevision: 202, PublicationState: "pending", IndexState: "pending"}
 	p := progressFrom(s)
-	if !strings.Contains(p.Message, "Ожидается публикация") || !strings.Contains(p.Message, "принято 698, опубликовано 202, индексировано 202") {
+	if p.Message != "публикация файлов…" || strings.Contains(p.Message, "принято") {
 		t.Fatal(p.Message)
 	}
-	s.PublishedRevision, s.PublicationState, s.IndexState = 698, "ready", "waiting_memory"
+	s.PublishedRevision, s.PublicationState, s.IndexState, s.AnalyzerMemoryLimitBytes = 698, "ready", "waiting_memory", 3584<<20
 	p = progressFrom(s)
-	if p.indexError != "" || !strings.Contains(p.Message, "памяти") || !strings.Contains(p.Message, "опубликовано 698, индексировано 202") {
+	if p.indexError != "" || !strings.Contains(p.Message, "ожидание памяти") || strings.Contains(p.Message, "принято") {
 		t.Fatal(p.Message)
 	}
-	s.IndexState, s.Indexing = "pending", true
-	if p := progressFrom(s); !strings.Contains(p.Message, "индексирует ревизию 698") || !needsIndexStatus(s) {
+	s.IndexState, s.Indexing, s.ProgressStage, s.ProgressCurrent, s.ProgressTotal = "pending", true, "populate", 500, 1000
+	if p := progressFrom(s); p.Message != "индексация: 500 / 1000 (50%)" || !needsIndexStatus(s) || !needsFastIndexPoll(s) {
+		t.Fatal(p)
+	}
+	s.IndexState, s.Indexing, s.ProgressStage = "evicted", false, ""
+	if p := progressFrom(s); p.Message != "готов (в кэше)" {
 		t.Fatal(p)
 	}
 	s.IndexState, s.Indexing = "error", false
 	s.IndexRetryAt = time.Now().Add(20 * time.Second)
 	s.IndexFailures = []indexFailure{{ID: 2, Revision: 698, Reason: "out_of_memory"}}
-	if p := progressFrom(s); p.indexError != "" || !strings.Contains(p.Message, "исчерпал память") || !strings.Contains(p.Message, "Следующая попытка") {
+	if p := progressFrom(s); p.indexError != "" || !strings.Contains(p.Message, "исчерпал память") || !strings.Contains(p.Message, "повтор в") {
 		t.Fatal(p)
 	}
 }
@@ -197,9 +201,9 @@ func testWatcherTransfer(t *testing.T, batchUpload bool, advertisedLimit int64) 
 		var started time.Time
 		engine.RunProject(ctx, project, checks, func(p Progress) {
 			switch p.Message {
-			case "Выгрузка на BSL Hub [0/130]":
+			case "отправка: 0 / 130 (0%)":
 				started = time.Now()
-			case "Выгрузка на BSL Hub [128/130]":
+			case "отправка: 128 / 130 (98%)":
 				if started.IsZero() || time.Since(started) < cfg.CheckInterval() {
 					t.Error("upload counter updated before the check interval")
 				}
@@ -235,7 +239,7 @@ func testWatcherTransfer(t *testing.T, batchUpload bool, advertisedLimit int64) 
 				if len(stages) > 0 && message == stages[0] {
 					stages = stages[1:]
 				}
-				if p.Message == "Синхронизировано" && p.Revision == doneRevision {
+				if p.Message == "готов" && p.Revision == doneRevision {
 					if len(stages) > 0 {
 						t.Fatalf("missing progress stages: %v", stages)
 					}
@@ -246,9 +250,9 @@ func testWatcherTransfer(t *testing.T, batchUpload bool, advertisedLimit int64) 
 			}
 		}
 	}
-	wantEvent("Начало синхронизации [sample] 1 файл...")
-	wantEvent("Синхронизировано [sample] 1 файл")
-	awaitReport(1, "Индексация файлов…", "Выгрузка на BSL Hub [0/1]")
+	wantEvent("[sample] Сервер: отправка файлов (1)…")
+	wantEvent("[sample] Сервер: отправлено файлов: 1")
+	awaitReport(1, "Индексация файлов…", "отправка: 0 / 1 (0%)")
 
 	lock.Lock()
 	initialCalls := calls
@@ -286,17 +290,9 @@ func testWatcherTransfer(t *testing.T, batchUpload bool, advertisedLimit int64) 
 		t.Fatal(err)
 	}
 	// The Windows notification should drive the bulk transfer without a manual check.
-	wantEvent("Начало синхронизации [sample] 130 файлов...")
-	if !batchUpload {
-		wantEvent("Режим передачи [sample] — Hub не объявил поддержку пакетов, файлы отправляются по одному")
-	}
-	wantEvent("Синхронизировано [sample] 130 файлов")
-	awaitReport(3, "Индексация файлов…", "Выгрузка на BSL Hub [0/130]", "Выгрузка на BSL Hub [128/130]")
-	if batchUpload {
-		wantEvent("Загрузки [sample] — пакетных 2, пофайловых 0")
-	} else {
-		wantEvent("Загрузки [sample] — пакетных 0, пофайловых 130")
-	}
+	wantEvent("[sample] Сервер: отправка файлов (130)…")
+	wantEvent("[sample] Сервер: отправлено файлов: 130")
+	awaitReport(3, "Индексация файлов…", "отправка: 0 / 130 (0%)", "отправка: 128 / 130 (98%)")
 	lock.Lock()
 	gotRevision, gotPuts, gotBytes := revision, puts, wireBytes
 	lock.Unlock()
@@ -433,7 +429,7 @@ func TestIndexFailurePollsWithoutRescanningOrRepeatingError(t *testing.T) {
 	for {
 		select {
 		case p := <-reports:
-			if p.IndexState == "metrics_unavailable" && p.Message == "Файлы отправлены, Hub ожидает подтверждение от BSL LS" {
+			if p.IndexState == "metrics_unavailable" && p.Message == "ожидание анализатора…" {
 				accepted = true
 			}
 			if accepted && strings.Contains(p.Message, "локального индекса") {

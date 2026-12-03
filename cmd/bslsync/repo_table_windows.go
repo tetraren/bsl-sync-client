@@ -128,6 +128,12 @@ func (a *application) buildRepoRow(project syncclient.Project) repoRow {
 
 func (a *application) remoteStatusMessage(project syncclient.Project) string {
 	if job := a.tasks[project.Name]; job != nil {
+		if job.progress.IndexState == "pending" && (job.progress.Indexing || job.progress.ProgressStage != "") {
+			started := job.progress.IndexingStartedAt
+			if started != nil && !started.IsZero() {
+				return syncclient.FormatIndexingStage(job.progress.ProgressStage, job.progress.ProgressCurrent, job.progress.ProgressTotal, started.Local())
+			}
+		}
 		return job.progress.Message
 	}
 	if a.progress[project.Name].FolderMissing {
@@ -152,12 +158,14 @@ func (a *application) projectIndexSummary(project syncclient.Project) string {
 	}
 	if !project.DisableRemote {
 		progress := a.progress[project.Name]
-		if progress.Revision > 0 {
-			label := fmt.Sprintf("рев. %d", progress.Revision)
-			if progress.IndexedAt != nil && !progress.IndexedAt.IsZero() {
-				label += " · " + progress.IndexedAt.Local().Format("02.01 15:04")
+		if progress.IndexedAt != nil && !progress.IndexedAt.IsZero() {
+			if progress.Documents > 0 {
+				parts = append(parts, fmt.Sprintf("%s (%d мод.)", progress.IndexedAt.Local().Format("15:04:05"), progress.Documents))
+			} else if progress.Revision > 0 {
+				parts = append(parts, fmt.Sprintf("%s (рев. %d)", progress.IndexedAt.Local().Format("15:04:05"), progress.Revision))
 			}
-			parts = append(parts, label)
+		} else if progress.Revision > 0 {
+			parts = append(parts, fmt.Sprintf("рев. %d", progress.Revision))
 		}
 	}
 	if len(parts) == 0 {
