@@ -49,6 +49,6 @@ go test ./...
 
 - **[lxn/walk](https://github.com/lxn/walk)** - нативный Windows GUI на Go.
 - **[modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite)** - чистый Go SQLite без CGO.
-- **[1c-syntax/bsl-language-server](https://github.com/1c-syntax/bsl-language-server)**, **[ibcmd-rs](https://github.com/khorevaa/ibcmd-rs)** и **Saby / v8unpack** - экосистема анализа и распаковки 1С.
+- **[1c-syntax/bsl-language-server](https://github.com/1c-syntax/bsl-language-server)**, **[Untru/ibcmd-rs](https://github.com/Untru/ibcmd-rs)** и **Saby / v8unpack** - экосистема анализа и распаковки 1С.
 
 См. файл `LICENSE` в корне репозитория и общие уведомления в [1c-bsl-mcp-suite](https://github.com/tetraren/1c-bsl-mcp-suite).
