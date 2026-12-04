@@ -234,7 +234,7 @@ func (c *localClient) run(ctx context.Context) {
 				publishStatus(localRuntimeInfo{message: "Готов к запуску (нет подключённых проектов)"})
 			}
 		case runtime == nil && !time.Now().Before(retryAt):
-			publishStatus(localRuntimeInfo{message: "Запуск BSL Hub и BSLLSmod…"})
+			publishStatus(localRuntimeInfo{message: "Запуск BSL Hub и bslls-sqlite…"})
 			started, err := syncclient.StartLocalRuntime(ctx, desiredCfg)
 			if err != nil {
 				publishStatus(localRuntimeInfo{message: "Ошибка запуска", err: err})
@@ -373,7 +373,7 @@ func (a *application) startLocalMCP() {
 				} else if info.running && !wasRunning {
 					detail := info.mcpURL
 					if info.analyzerVersion != "" || info.hubVersion != "" {
-						detail = fmt.Sprintf("BSLLSmod %s, Hub %s, -Xmx%s, CPU=%d, %s",
+						detail = fmt.Sprintf("bslls-sqlite %s, Hub %s, -Xmx%s, CPU=%d, %s",
 							info.analyzerVersion, info.hubVersion, info.javaHeap, info.javaCPUs, info.mcpURL)
 					}
 					a.recordEvent(time.Now(), "Локальный MCP запущен ("+detail+")")

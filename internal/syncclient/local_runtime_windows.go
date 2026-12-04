@@ -68,7 +68,7 @@ func DetectLocalCapabilities(executableDir string) LocalCapabilities {
 	}
 	caps := LocalCapabilities{
 		JavaPath:   filepath.Join(exe, "java", "bin", "java.exe"),
-		JarPath:    filepath.Join(exe, "bsllsmod.jar"),
+		JarPath:    filepath.Join(exe, "bslls-sqlite.jar"),
 		HubPath:    filepath.Join(exe, "bsl-sync-hub.exe"),
 		UnpackPath: filepath.Join(exe, "bslunpack.exe"),
 	}
@@ -82,7 +82,7 @@ func DetectLocalCapabilities(executableDir string) LocalCapabilities {
 		}
 		return true
 	}
-	hasJar := check(caps.JarPath, "bsllsmod.jar")
+	hasJar := check(caps.JarPath, "bslls-sqlite.jar")
 	hasHub := check(caps.HubPath, "bsl-sync-hub.exe")
 	hasJava := check(caps.JavaPath, "java\\bin\\java.exe")
 	caps.Available = hasJar && hasHub && hasJava
@@ -98,7 +98,7 @@ func DetectLocalCapabilities(executableDir string) LocalCapabilities {
 		if json.Unmarshal(raw, &manifest) == nil {
 			for _, item := range manifest.Components {
 				switch strings.ToLower(item.File) {
-				case "bsllsmod.jar":
+				case "bslls-sqlite.jar", "bsllsmod.jar":
 					caps.AnalyzerVersion = item.Version
 				case "bsl-sync-hub.exe":
 					caps.HubVersion = item.Version
@@ -226,7 +226,7 @@ func buildAnalyzerJavaArgs(javaHome, jar, data, temp, managed, index, tokenFile,
 			"-XX:+IdleTuningGcOnIdle",
 			"-XX:+IdleTuningCompactOnIdle",
 			"-XX:IdleTuningMinIdleWaitTime=30",
-			"-Xshareclasses:name=bsllsmod,cacheDir="+scc+",nonfatal",
+			"-Xshareclasses:name=bslls-sqlite,cacheDir="+scc+",nonfatal",
 			"-Xscmx160m",
 			"-Xscmaxaot48m",
 		)
@@ -295,7 +295,7 @@ func StartLocalRuntime(parent context.Context, cfg RuntimeConfig) (*LocalRuntime
 		data = resolved
 	}
 	java := filepath.Join(exe, "java", "bin", "java.exe")
-	jar := filepath.Join(exe, "bsllsmod.jar")
+	jar := filepath.Join(exe, "bslls-sqlite.jar")
 	hub := filepath.Join(exe, "bsl-sync-hub.exe")
 	for _, file := range []string{java, jar, hub} {
 		info, err := os.Stat(file)
@@ -389,18 +389,18 @@ func StartLocalRuntime(parent context.Context, cfg RuntimeConfig) (*LocalRuntime
 	portCh := make(chan string, 1)
 	javaLog := filepath.Join(logs, "java.stdout.log")
 	if err := r.start(analyzer, javaLog, portCh); err != nil {
-		return nil, fmt.Errorf("запуск BSLLSmod: %w", err)
+		return nil, fmt.Errorf("запуск bslls-sqlite: %w", err)
 	}
 	select {
 	case <-ctx.Done():
-		return nil, fmt.Errorf("BSLLSmod не сообщил HTTP-порт (%s): %w", javaLog, ctx.Err())
+		return nil, fmt.Errorf("bslls-sqlite не сообщил HTTP-порт (%s): %w", javaLog, ctx.Err())
 	case err := <-r.exited:
 		return nil, err
 	case port := <-portCh:
 		r.base = "http://127.0.0.1:" + port
 	}
 	if err := r.waitHTTP(ctx, "/_hub/v1/capabilities", nil); err != nil {
-		return nil, fmt.Errorf("BSLLSmod не готов (%s): %w", javaLog, err)
+		return nil, fmt.Errorf("bslls-sqlite не готов (%s): %w", javaLog, err)
 	}
 
 	verifyOnStart := "0"

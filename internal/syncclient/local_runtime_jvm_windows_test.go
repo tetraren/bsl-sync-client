@@ -14,7 +14,7 @@ func TestBuildAnalyzerJavaArgsOpenJ9AndHotSpot(t *testing.T) {
 		t.Fatal(err)
 	}
 	dataOpenJ9 := t.TempDir()
-	args, err := buildAnalyzerJavaArgs(openj9Home, "bsllsmod.jar", dataOpenJ9, "tmp", "managed", "index", "tok", "2400m", 4)
+	args, err := buildAnalyzerJavaArgs(openj9Home, "bslls-sqlite.jar", dataOpenJ9, "tmp", "managed", "index", "tok", "2400m", 4)
 	if err != nil {
 		t.Fatalf("openj9 args error: %v", err)
 	}
@@ -26,7 +26,7 @@ func TestBuildAnalyzerJavaArgsOpenJ9AndHotSpot(t *testing.T) {
 	}
 	hasSCC := false
 	for _, a := range args {
-		if strings.HasPrefix(a, "-Xshareclasses:name=bsllsmod,cacheDir=") {
+		if strings.HasPrefix(a, "-Xshareclasses:name=bslls-sqlite,cacheDir=") {
 			hasSCC = true
 			break
 		}
@@ -39,7 +39,7 @@ func TestBuildAnalyzerJavaArgsOpenJ9AndHotSpot(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(hotspotHome, "release"), []byte("JAVA_VERSION=\"25.0.5.1\"\nIMPLEMENTOR=\"Microsoft\"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	argsHot, err := buildAnalyzerJavaArgs(hotspotHome, "bsllsmod.jar", t.TempDir(), "tmp", "managed", "index", "tok", "2400m", 4)
+	argsHot, err := buildAnalyzerJavaArgs(hotspotHome, "bslls-sqlite.jar", t.TempDir(), "tmp", "managed", "index", "tok", "2400m", 4)
 	if err != nil {
 		t.Fatalf("hotspot args error: %v", err)
 	}

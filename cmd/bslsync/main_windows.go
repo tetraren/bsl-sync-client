@@ -538,7 +538,7 @@ func (a *application) updateLocalHeader() {
 		}
 		ver := ""
 		if a.localInfo.analyzerVersion != "" {
-			ver = " · BSLLSmod " + a.localInfo.analyzerVersion
+			ver = " · bslls-sqlite " + a.localInfo.analyzerVersion
 		}
 		text = fmt.Sprintf("Локальный MCP: %s%s · %s", state, ver, url)
 	case a.localInfo.message != "":

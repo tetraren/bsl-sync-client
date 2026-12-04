@@ -55,12 +55,12 @@ func TestDetectLocalCapabilities(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "java", "bin"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	for _, rel := range []string{"bsllsmod.jar", "bsl-sync-hub.exe", "bslunpack.exe", filepath.Join("java", "bin", "java.exe")} {
+	for _, rel := range []string{"bslls-sqlite.jar", "bsl-sync-hub.exe", "bslunpack.exe", filepath.Join("java", "bin", "java.exe")} {
 		if err := os.WriteFile(filepath.Join(dir, rel), []byte("ok"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	manifest := `{"components":[{"file":"bsllsmod.jar","version":"1.1.0-rc.9-try2.27"},{"file":"bsl-sync-hub.exe","version":"0.4.7"}]}`
+	manifest := `{"components":[{"file":"bslls-sqlite.jar","version":"0.2.30"},{"file":"bsl-sync-hub.exe","version":"0.4.11"}]}`
 	if err := os.WriteFile(filepath.Join(dir, "versions.json"), []byte(manifest), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func TestDetectLocalCapabilities(t *testing.T) {
 	if !caps.Available || !caps.UnpackAvailable || len(caps.Missing) != 0 {
 		t.Fatalf("populated dir caps = %+v", caps)
 	}
-	if caps.AnalyzerVersion != "1.1.0-rc.9-try2.27" || caps.HubVersion != "0.4.7" {
+	if caps.AnalyzerVersion != "0.2.30" || caps.HubVersion != "0.4.11" {
 		t.Fatalf("versions = %+v", caps)
 	}
 }

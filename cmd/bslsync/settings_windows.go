@@ -38,12 +38,12 @@ func (a *application) openSettings() {
 	if a.localInfo.running {
 		localStatus = "Работает"
 		if a.localInfo.analyzerVersion != "" || a.localInfo.hubVersion != "" {
-			localStatus = fmt.Sprintf("Работает (BSLLSmod %s, Hub %s)", a.localInfo.analyzerVersion, a.localInfo.hubVersion)
+			localStatus = fmt.Sprintf("Работает (bslls-sqlite %s, Hub %s)", a.localInfo.analyzerVersion, a.localInfo.hubVersion)
 		}
 	} else if !caps.Available {
 		localStatus = "Недоступен (отсутствуют: " + strings.Join(caps.Missing, ", ") + ")"
 	} else if caps.AnalyzerVersion != "" || caps.HubVersion != "" {
-		localStatus = fmt.Sprintf("Доступен (BSLLSmod %s, Hub %s)", caps.AnalyzerVersion, caps.HubVersion)
+		localStatus = fmt.Sprintf("Доступен (bslls-sqlite %s, Hub %s)", caps.AnalyzerVersion, caps.HubVersion)
 	}
 
 	serverStatus := "Вход не выполнен"
