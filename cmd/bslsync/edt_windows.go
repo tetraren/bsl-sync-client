@@ -215,10 +215,11 @@ func (op *conversion) runEDT(ctx context.Context, unpacker, dbPath string, timin
 		}
 	}()
 
-	xmlExport := conversion{kind: "export-xml", container: op.container, folder: filepath.Join(root, "xml")}
+	xmlExport := conversion{kind: "export-xml", container: op.container, folder: filepath.Join(root, "xml"), ignoreErrors: op.ignoreErrors}
 	if err := xmlExport.run(ctx, unpacker, "", timing.next); err != nil {
 		return err
 	}
+	op.stats = xmlExport.stats
 	timing.next("edt_start")
 	result := filepath.Join(root, "output", filepath.Base(root)+"-project")
 	if err := os.Mkdir(filepath.Dir(result), 0700); err != nil {

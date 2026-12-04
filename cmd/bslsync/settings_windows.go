@@ -8,11 +8,13 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unsafe"
 
 	"bsl-sync-client/internal/syncclient"
 	"github.com/lxn/walk"
 	d "github.com/lxn/walk/declarative"
 	"github.com/lxn/win"
+	"golang.org/x/sys/windows"
 )
 
 func (a *application) openSettings() {
@@ -359,12 +361,78 @@ func (a *application) updatePauseButton() {
 	_ = a.pause.SetText(label)
 }
 
+const unpackRunningResumeMessage = "Выполняется процесс распаковки (bslunpack.exe). Дождитесь его завершения или завершите процесс bslunpack.exe принудительно (например, через Диспетчер задач), после чего нажмите «Продолжить»."
+
+var isUnpackProcessRunning = func() bool {
+	return isWindowsProcessRunning("bslunpack.exe")
+}
+
+func isWindowsProcessRunning(exeName string) bool {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(snap)
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	if err := windows.Process32First(snap, &entry); err != nil {
+		return false
+	}
+	for {
+		if strings.EqualFold(windows.UTF16ToString(entry.ExeFile[:]), exeName) {
+			return true
+		}
+		if err := windows.Process32Next(snap, &entry); err != nil {
+			break
+		}
+	}
+	return false
+}
+
+func (a *application) reconcileStaleImportOnStartup() {
+	hasPendingDB := a.db != nil && a.db.HasPendingUnpack(a.ctx)
+	if a.config.Import == nil && !hasPendingDB {
+		return
+	}
+	if isUnpackProcessRunning() {
+		return
+	}
+	if hasPendingDB {
+		if err := a.db.ClearPendingUnpack(a.ctx); err != nil {
+			a.errors.Error("Не удалось сбросить флаг прерванной распаковки в SQLite", "error", err)
+			return
+		}
+	}
+	if a.config.Import != nil {
+		next := a.config
+		next.Import = nil
+		if err := saveConfig(a.dir, next); err != nil {
+			a.errors.Error("Не удалось сбросить флаг ожидания распаковки", "error", err)
+			return
+		}
+		a.config = next
+	}
+}
+
 func (a *application) togglePause() {
 	next := a.config
-	if next.Import != nil && a.conversion == nil {
-		if err := a.db.CheckResume(a.ctx); err != nil {
-			a.showError(errors.Join(err, errors.New("Для восстановления выберите «Добавить CF/CFE...» и повторите распаковку исходного файла.")))
+	hasPendingDB := a.db != nil && a.db.HasPendingUnpack(a.ctx)
+	if (next.Import != nil || hasPendingDB) && a.conversion == nil {
+		if isUnpackProcessRunning() {
+			a.showError(errors.New(unpackRunningResumeMessage))
 			return
+		}
+		if hasPendingDB {
+			if err := a.db.ClearPendingUnpack(a.ctx); err != nil {
+				a.showError(err)
+				return
+			}
+		}
+		if a.db != nil {
+			if err := a.db.CheckResume(a.ctx); err != nil {
+				a.showError(err)
+				return
+			}
 		}
 		next.Import = nil
 		next.Paused = false

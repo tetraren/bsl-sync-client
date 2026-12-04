@@ -25,12 +25,24 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+type unpackStats struct {
+	Created       int      `json:"created"`
+	Changed       int      `json:"changed"`
+	Removed       int      `json:"removed"`
+	Skipped       int      `json:"skipped"`
+	Cached        int      `json:"cached"`
+	Kept          int      `json:"kept_local"`
+	SkippedErrors int      `json:"skipped_errors,omitempty"`
+	ErrorDetails  []string `json:"error_details,omitempty"`
+}
+
 type conversion struct {
 	kind, project, folder, container, stage string
-	cache, overwrite                        bool
+	cache, overwrite, ignoreErrors          bool
 	enableLocal, enableRemote               bool
 	edtCLI, edtBase, edtTemp                string
 	started                                 time.Time
+	stats                                   *unpackStats
 }
 
 func (a *application) importFile() {
@@ -73,7 +85,7 @@ func (a *application) importContainer(asEDT bool) {
 	}
 	var dlg *walk.Dialog
 	var path, nameEdit, edtCLI, edtBase, edtTemp *walk.LineEdit
-	var localCheck, remoteCheck *walk.CheckBox
+	var ignoreErrorsCheck, localCheck, remoteCheck *walk.CheckBox
 	var accept, cancel *walk.PushButton
 	modes := a.currentModesChoice()
 	binder := &autoNameBinder{}
@@ -126,6 +138,11 @@ func (a *application) importContainer(asEDT bool) {
 			edtDirectoryField(owner, &edtTemp, a.config.EDTTempDir, edtTempHint, "%TEMP% (по умолчанию)"))
 	}
 	children = append(children,
+		leftCheckBox(d.CheckBox{
+			AssignTo:    &ignoreErrorsCheck,
+			Text:        "Игнорировать ошибки",
+			ToolTipText: "Пропускать повреждённые записи в CF/CFE (например, защищённые макеты). Часть метаданных может отсутствовать.",
+		}),
 		d.GroupBox{Title: "Подключить после распаковки", Layout: d.VBox{Spacing: 6}, Children: []d.Widget{
 			leftCheckBox(d.CheckBox{AssignTo: &localCheck, Text: modes.localLabel, Enabled: modes.localAvail, Checked: modes.defaultLoc}),
 			leftCheckBox(d.CheckBox{AssignTo: &remoteCheck, Text: modes.remoteLabel, Enabled: modes.remoteAvail, Checked: modes.defaultRem}),
@@ -146,6 +163,7 @@ func (a *application) importContainer(asEDT bool) {
 				d.PushButton{AssignTo: &accept, Text: action, ToolTipText: hint, MinSize: d.Size{Width: 110}, OnClicked: func() {
 					op.started = time.Now()
 					op.folder = filepath.Clean(strings.TrimSpace(path.Text()))
+					op.ignoreErrors = ignoreErrorsCheck.Checked()
 					op.enableLocal = localCheck.Checked()
 					op.enableRemote = remoteCheck.Checked()
 					if op.enableLocal || op.enableRemote {
@@ -345,6 +363,491 @@ func saveContainer(owner win.HWND, folder, ext string) (string, error) {
 	return windows.UTF16ToString(buf), nil
 }
 
+func validateUpdateSource(folder, src string) error {
+	ext := filepath.Ext(src)
+	if !strings.EqualFold(ext, ".cf") && !strings.EqualFold(ext, ".cfe") {
+		return errors.New("Выберите файл CF или CFE.")
+	}
+	if expectedExt, err := containerExtension(folder); err == nil && !strings.EqualFold(ext, expectedExt) {
+		return fmt.Errorf("Тип выбранного файла не соответствует репозиторию (ожидается %s).", expectedExt)
+	}
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || projectindex.IsLink(info) {
+		return errors.New("Выберите обычный файл.")
+	}
+	if containsPath(folder, src) {
+		return errors.New("Исходный CF/CFE должен находиться за пределами папки репозитория.")
+	}
+	if realFolder, err := resolvedWindowsPath(folder); err == nil {
+		if realSrc, err := resolvedWindowsPath(src); err == nil && containsPath(realFolder, realSrc) {
+			return errors.New("Исходный CF/CFE должен находиться за пределами папки репозитория.")
+		}
+	}
+	return nil
+}
+
+func (a *application) updateFromContainer() {
+	i, _ := a.selected()
+	if !a.available() || i < 0 {
+		return
+	}
+	p := a.config.Projects[i]
+	if p.Removal != nil || a.isRemoving(p.Name) {
+		return
+	}
+	if isEDTProject(p.Folder) {
+		a.showError(errors.New("Обновление из CF/CFE недоступно для проекта 1C:EDT."))
+		return
+	}
+	picker := walk.FileDialog{
+		Title:          "Обновить из CF/CFE",
+		Filter:         "Конфигурации и расширения 1С (*.cf, *.cfe)|*.cf;*.cfe",
+		InitialDirPath: filepath.Dir(p.Folder),
+	}
+	ok, err := picker.ShowOpen(a.window)
+	if err != nil {
+		a.showError(err)
+		return
+	}
+	if !ok {
+		return
+	}
+	src := picker.FilePath
+	if err := validateUpdateSource(p.Folder, src); err != nil {
+		a.showError(err)
+		return
+	}
+	ignoreErrors := false
+	if partialErrors := a.projectPartialErrors(p.Folder); partialErrors > 0 {
+		a.setPartialErrors(p.Name, partialErrors)
+		prompt := fmt.Sprintf(
+			"Репозиторий «%s» ранее был распакован не полностью (пропущено ошибок: %d).\r\n\r\nИгнорировать повреждённые записи при обновлении сразу?\r\n\r\nДа — пропустить повреждённые записи\r\nНет — выполнить строгую проверку без пропуска ошибок",
+			p.Name, partialErrors,
+		)
+		switch walk.MsgBox(a.window, "Обновление из CF/CFE", prompt, walk.MsgBoxYesNoCancel|walk.MsgBoxIconQuestion) {
+		case walk.DlgCmdYes:
+			ignoreErrors = true
+		case walk.DlgCmdNo:
+			ignoreErrors = false
+		default:
+			return
+		}
+	}
+	a.startConversion(&conversion{
+		kind:         "update",
+		project:      p.Name,
+		folder:       p.Folder,
+		container:    src,
+		cache:        !a.config.DisableUnpackCache,
+		ignoreErrors: ignoreErrors,
+		stage:        "Подготовка к обновлению…",
+		started:      time.Now(),
+	})
+}
+
+func formatUpdateResult(project string, elapsed time.Duration, stats *unpackStats) string {
+	dur := syncclient.FormatDuration(elapsed)
+	if stats == nil {
+		return fmt.Sprintf("Обновлено [%s] из CF/CFE за %s", project, dur)
+	}
+	if stats.Created == 0 && stats.Changed == 0 && stats.Removed == 0 {
+		msg := fmt.Sprintf("Обновление [%s] из CF/CFE за %s: изменений нет (пропущено %d, из кэша %d", project, dur, stats.Skipped, stats.Cached)
+		if stats.Kept > 0 {
+			msg += fmt.Sprintf(", сохранено локальных %d", stats.Kept)
+		}
+		if stats.SkippedErrors > 0 {
+			msg += fmt.Sprintf(", пропущено ошибок %d — часть метаданных может отсутствовать", stats.SkippedErrors)
+		}
+		return msg + ")"
+	}
+	msg := fmt.Sprintf("Обновлено [%s] из CF/CFE за %s: новых %d, изменено %d, удалено %d, пропущено %d (из кэша %d)",
+		project, dur, stats.Created, stats.Changed, stats.Removed, stats.Skipped, stats.Cached)
+	if stats.Kept > 0 {
+		msg += fmt.Sprintf(", сохранено локальных %d", stats.Kept)
+	}
+	if stats.SkippedErrors > 0 {
+		msg += fmt.Sprintf(", пропущено ошибок %d (часть метаданных может отсутствовать)", stats.SkippedErrors)
+	}
+	return msg
+}
+
+func (a *application) projectPartialErrors(folder string) int {
+	root, err := os.OpenRoot(folder)
+	if err != nil {
+		return 0
+	}
+	id, err := projectindex.FolderID(root)
+	root.Close()
+	if err != nil {
+		return 0
+	}
+	db, err := projectindex.Open(filepath.Join(a.dir, "sync.db"))
+	if err != nil {
+		return 0
+	}
+	defer db.Close()
+	var n int
+	_ = db.QueryRow("SELECT partial_errors FROM unpack_project WHERE root_id=?", id).Scan(&n)
+	return n
+}
+
+func (a *application) setPartialErrors(name string, count int) {
+	if a.partialErrors == nil {
+		a.partialErrors = make(map[string]int)
+	}
+	if count > 0 {
+		a.partialErrors[name] = count
+	} else {
+		delete(a.partialErrors, name)
+	}
+}
+
+func (a *application) refreshPartialErrors(name, folder string) {
+	a.setPartialErrors(name, a.projectPartialErrors(folder))
+}
+
+func (a *application) loadPartialErrors() {
+	a.partialErrors = make(map[string]int, len(a.config.Projects))
+	if len(a.config.Projects) == 0 {
+		return
+	}
+	db, err := projectindex.Open(filepath.Join(a.dir, "sync.db"))
+	if err != nil {
+		return
+	}
+	defer db.Close()
+	for _, project := range a.config.Projects {
+		root, err := os.OpenRoot(project.Folder)
+		if err != nil {
+			continue
+		}
+		id, err := projectindex.FolderID(root)
+		root.Close()
+		if err != nil {
+			continue
+		}
+		var n int
+		if db.QueryRow("SELECT partial_errors FROM unpack_project WHERE root_id=?", id).Scan(&n) == nil && n > 0 {
+			a.partialErrors[project.Name] = n
+		}
+	}
+}
+
+func formatRepoLocation(folder string, partialErrors int, folderMissing bool) string {
+	value := folder
+	if partialErrors > 0 {
+		value += fmt.Sprintf("  ·  неполная распаковка (пропущено ошибок: %d)", partialErrors)
+	}
+	if folderMissing {
+		value += "  ·  " + syncclient.ErrFolderNotFound.Error()
+	}
+	return value
+}
+
+var topLevelMetadataFoldersRU = map[string]string{
+	"Catalogs":                    "Справочники",
+	"Documents":                   "Документы",
+	"DataProcessors":              "Обработки",
+	"Reports":                     "Отчёты",
+	"CommonModules":               "ОбщиеМодули",
+	"CommonForms":                 "ОбщиеФормы",
+	"CommonTemplates":             "ОбщиеМакеты",
+	"CommonPictures":              "ОбщиеКартинки",
+	"CommonCommands":              "ОбщиеКоманды",
+	"CommonAttributes":            "ОбщиеРеквизиты",
+	"Constants":                   "Константы",
+	"Enums":                       "Перечисления",
+	"InformationRegisters":        "РегистрыСведений",
+	"AccumulationRegisters":       "РегистрыНакопления",
+	"AccountingRegisters":         "РегистрыБухгалтерии",
+	"CalculationRegisters":        "РегистрыРасчета",
+	"ChartsOfCharacteristicTypes": "ПланыВидовХарактеристик",
+	"ChartsOfAccounts":            "ПланыСчетов",
+	"ChartsOfCalculationTypes":    "ПланыВидовРасчета",
+	"BusinessProcesses":           "БизнесПроцессы",
+	"Tasks":                       "Задачи",
+	"ExchangePlans":               "ПланыОбмена",
+	"DocumentJournals":            "ЖурналыДокументов",
+	"DocumentNumerators":          "НумераторыДокументов",
+	"Sequences":                   "Последовательности",
+	"Subsystems":                  "Подсистемы",
+	"Roles":                       "Роли",
+	"SessionParameters":           "ПараметрыСеанса",
+	"FunctionalOptions":           "ФункциональныеОпции",
+	"FunctionalOptionsParameters": "ПараметрыФункциональныхОпций",
+	"DefinedTypes":                "ОпределяемыеТипы",
+	"EventSubscriptions":          "ПодпискиНаСобытия",
+	"ScheduledJobs":               "РегламентныеЗадания",
+	"SettingsStorages":            "ХранилищаНастроек",
+	"FilterCriteria":              "КритерииОтбора",
+	"CommandGroups":               "ГруппыКоманд",
+	"WebServices":                 "WebСервисы",
+	"HTTPServices":                "HTTPСервисы",
+	"WSReferences":                "WSСсылки",
+	"XDTOPackages":                "ПакетыXDTO",
+	"ExternalDataSources":         "ВнешниеИсточникиДанных",
+	"Styles":                      "Стили",
+	"StyleItems":                  "ЭлементыСтиля",
+	"Languages":                   "Языки",
+	"Interfaces":                  "Интерфейсы",
+	"IntegrationServices":         "СервисыИнтеграции",
+	"Bots":                        "Боты",
+}
+
+var childMetadataFoldersRU = map[string]string{
+	"Forms":           "Формы",
+	"Templates":       "Макеты",
+	"Commands":        "Команды",
+	"Tables":          "Таблицы",
+	"Cubes":           "Кубы",
+	"DimensionTables": "ТаблицыИзмерений",
+	"Recalculations":  "Перерасчеты",
+	"Subsystems":      "Подсистемы",
+	"Functions":       "Функции",
+}
+
+func translateMetadataPathToRussian(rawPath string) string {
+	normalized := strings.ReplaceAll(strings.TrimSpace(rawPath), "/", `\`)
+	normalized = strings.TrimPrefix(normalized, `.\`)
+	normalized = strings.TrimPrefix(normalized, `\`)
+	if normalized == "" {
+		return ""
+	}
+	parts := strings.Split(normalized, `\`)
+	for i, seg := range parts {
+		if i == 0 {
+			if ru, ok := topLevelMetadataFoldersRU[seg]; ok {
+				parts[0] = ru
+				continue
+			}
+			// Not a top-level metadata collection folder; leave path segments untouched.
+			break
+		}
+		if strings.EqualFold(seg, "Ext") {
+			break
+		}
+		if i%2 == 0 {
+			if ru, ok := childMetadataFoldersRU[seg]; ok {
+				parts[i] = ru
+			}
+		}
+	}
+	return strings.Join(parts, `\`)
+}
+
+type corruptEntryDetail struct {
+	prefix string
+	path   string
+	reason string
+}
+
+var corruptEntryPathPrefixes = []string{
+	"failed to inflate source asset ",
+	"failed to inflate parent configuration ",
+	"failed to export ",
+	"failed to decode ",
+}
+
+func looksLikeMetadataRelPath(candidate string) bool {
+	if candidate == "" || strings.ContainsAny(candidate, " \t\r\n") {
+		return false
+	}
+	norm := strings.ReplaceAll(candidate, "/", `\`)
+	norm = strings.TrimPrefix(norm, `.\`)
+	norm = strings.TrimPrefix(norm, `\`)
+	if !strings.Contains(norm, `\`) {
+		return false
+	}
+	first, _, _ := strings.Cut(norm, `\`)
+	if _, ok := topLevelMetadataFoldersRU[first]; ok {
+		return true
+	}
+	return strings.EqualFold(first, "Ext")
+}
+
+func extractCorruptEntry(item string) (corruptEntryDetail, bool) {
+	item = strings.TrimSpace(item)
+	if item == "" {
+		return corruptEntryDetail{}, false
+	}
+	for _, pref := range corruptEntryPathPrefixes {
+		if strings.HasPrefix(item, pref) {
+			rest := strings.TrimSpace(item[len(pref):])
+			pathPart, reasonPart, hasColon := strings.Cut(rest, ": ")
+			if hasColon {
+				pathPart = strings.Trim(pathPart, "`\"'")
+				if pathPart != "" {
+					return corruptEntryDetail{
+						prefix: strings.TrimSpace(pref),
+						path:   translateMetadataPathToRussian(pathPart),
+						reason: strings.TrimSpace(reasonPart),
+					}, true
+				}
+			}
+		}
+	}
+	if left, right, hasColon := strings.Cut(item, ": "); hasColon {
+		left = strings.TrimSpace(left)
+		// Direct "<path>: <reason>" or "<prefix> <path>: <reason>"
+		if looksLikeMetadataRelPath(strings.Trim(left, "`\"'")) {
+			return corruptEntryDetail{
+				path:   translateMetadataPathToRussian(strings.Trim(left, "`\"'")),
+				reason: strings.TrimSpace(right),
+			}, true
+		}
+		if idx := strings.LastIndexByte(left, ' '); idx > 0 {
+			cand := strings.Trim(left[idx+1:], "`\"'")
+			if looksLikeMetadataRelPath(cand) {
+				return corruptEntryDetail{
+					prefix: strings.TrimSpace(left[:idx]),
+					path:   translateMetadataPathToRussian(cand),
+					reason: strings.TrimSpace(right),
+				}, true
+			}
+		}
+	}
+	return corruptEntryDetail{}, false
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "…"
+}
+
+func formatCorruptEntriesPrompt(stderr string) string {
+	raw := strings.TrimSpace(stderr)
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+
+	var entries []corruptEntryDetail
+	var summaryParts []string
+	var hintLines []string
+	seenSummary := make(map[string]struct{})
+	addSummary := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		if _, dup := seenSummary[s]; dup {
+			return
+		}
+		seenSummary[s] = struct{}{}
+		summaryParts = append(summaryParts, s)
+	}
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.Contains(trimmed, "--ignore-errors") {
+			hintLines = append(hintLines, trimmed)
+			continue
+		}
+		for _, part := range strings.Split(trimmed, "; ") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if entry, ok := extractCorruptEntry(part); ok {
+				entries = append(entries, entry)
+				if entry.prefix != "" {
+					addSummary(entry.prefix)
+				}
+			} else {
+				addSummary(part)
+			}
+		}
+	}
+
+	const question = "Повторить распаковку с игнорированием ошибок?"
+	if len(entries) == 0 {
+		body := truncateRunes(raw, 1300)
+		return fmt.Sprintf("При распаковке обнаружены повреждённые записи в CF/CFE:\r\n\r\n%s\r\n\r\n%s", body, question)
+	}
+
+	var b strings.Builder
+	b.WriteString("При распаковке обнаружены повреждённые записи в CF/CFE:\r\n\r\n")
+
+	const maxShownEntries = 10
+	const maxEntriesChars = 1100
+	shown := 0
+	for _, entry := range entries {
+		var itemBuf strings.Builder
+		itemBuf.WriteString("- ")
+		itemBuf.WriteString(entry.path)
+		itemBuf.WriteString("\r\n")
+		if entry.reason != "" {
+			itemBuf.WriteString("  ")
+			itemBuf.WriteString(entry.reason)
+			itemBuf.WriteString("\r\n")
+		}
+		if shown >= maxShownEntries || (shown > 0 && b.Len()+itemBuf.Len() > maxEntriesChars) {
+			break
+		}
+		b.WriteString(itemBuf.String())
+		shown++
+	}
+	if hidden := len(entries) - shown; hidden > 0 {
+		fmt.Fprintf(&b, "…и ещё %d\r\n", hidden)
+	}
+
+	if len(summaryParts) > 0 || len(hintLines) > 0 {
+		b.WriteString("\r\n")
+		if len(summaryParts) > 0 {
+			b.WriteString(truncateRunes(strings.Join(summaryParts, "; "), 260))
+			b.WriteString("\r\n")
+		}
+		for _, hint := range hintLines {
+			b.WriteString(hint)
+			b.WriteString("\r\n")
+		}
+	}
+	b.WriteString("\r\n")
+	b.WriteString(question)
+	return b.String()
+}
+
+func formatSkippedUnpackEvents(stats *unpackStats) []string {
+	if stats == nil || (stats.SkippedErrors <= 0 && len(stats.ErrorDetails) == 0) {
+		return nil
+	}
+	var events []string
+	for _, raw := range stats.ErrorDetails {
+		detail := strings.TrimSpace(raw)
+		if detail == "" {
+			continue
+		}
+		if entry, ok := extractCorruptEntry(detail); ok {
+			if entry.reason != "" {
+				events = append(events, fmt.Sprintf("Ошибка при распаковке: %s — %s. Файл пропущен.", entry.path, entry.reason))
+			} else {
+				events = append(events, fmt.Sprintf("Ошибка при распаковке: %s. Файл пропущен.", entry.path))
+			}
+			continue
+		}
+		events = append(events, fmt.Sprintf("Ошибка при распаковке: %s. Файл пропущен.", detail))
+	}
+	if len(events) == 0 && stats.SkippedErrors > 0 {
+		events = append(events, fmt.Sprintf("Ошибка при распаковке: пропущено повреждённых записей: %d. Файлы пропущены.", stats.SkippedErrors))
+	} else if hidden := stats.SkippedErrors - len(events); hidden > 0 {
+		events = append(events, fmt.Sprintf("Ошибка при распаковке: …и ещё %d записей пропущено.", hidden))
+	}
+	return events
+}
+
+func (a *application) recordSkippedUnpackErrors(stats *unpackStats) {
+	now := time.Now()
+	for _, msg := range formatSkippedUnpackEvents(stats) {
+		a.recordEvent(now, msg)
+	}
+}
+
 func (a *application) packSelected() {
 	i, _ := a.selected()
 	if !a.available() || i < 0 {
@@ -359,6 +862,12 @@ func (a *application) packSelected() {
 	if err != nil {
 		a.showError(err)
 		return
+	}
+	if partialErrors := a.projectPartialErrors(p.Folder); partialErrors > 0 {
+		warn := fmt.Sprintf("Внимание: проект «%s» был распакован не полностью (пропущено ошибок: %d).\r\nЧасть метаданных может отсутствовать в собранном файле.\r\n\r\nПродолжить сборку?", p.Name, partialErrors)
+		if walk.MsgBox(a.window, "Неполная распаковка проекта", warn, walk.MsgBoxYesNo|walk.MsgBoxIconWarning|walk.MsgBoxDefButton2) != walk.DlgCmdYes {
+			return
+		}
 	}
 	output, err := saveContainer(a.window.Handle(), p.Folder, ext)
 	if err != nil {
@@ -423,8 +932,12 @@ func (a *application) logConversionError(op *conversion, err error) {
 	a.errors.Error("Ошибка преобразования CF/CFE", attrs...)
 }
 
-func (op *conversion) run(ctx context.Context, exe, db string, stage func(string)) error {
-	args := []string{op.kind}
+func (op *conversion) commandArgs(db string) []string {
+	subcmd := op.kind
+	if subcmd == "update" {
+		subcmd = "unpack"
+	}
+	args := []string{subcmd}
 	if op.kind == "pack" {
 		args = append(args, op.folder, op.container)
 		if op.overwrite {
@@ -432,14 +945,22 @@ func (op *conversion) run(ctx context.Context, exe, db string, stage func(string
 		}
 	} else {
 		args = append(args, op.container, op.folder)
-		if op.cache && op.kind == "unpack" {
+		if op.cache && (op.kind == "unpack" || op.kind == "update") {
 			args = append(args, "--use-cache")
+		}
+		if op.ignoreErrors && (op.kind == "unpack" || op.kind == "update" || op.kind == "export-xml") {
+			args = append(args, "--ignore-errors")
 		}
 	}
 	if op.kind != "export-xml" {
 		args = append(args, "--db", db)
 	}
 	args = append(args, "--json-progress")
+	return args
+}
+
+func (op *conversion) run(ctx context.Context, exe, db string, stage func(string)) error {
+	args := op.commandArgs(db)
 	cmd := exec.CommandContext(ctx, exe, args...)
 	cmd.Dir = filepath.Dir(exe)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
@@ -456,7 +977,11 @@ func (op *conversion) run(ctx context.Context, exe, db string, stage func(string
 	completed := false
 	var parseErr error
 	for scanner.Scan() {
-		var event struct{ Event, Stage string }
+		var event struct {
+			Event string `json:"event"`
+			Stage string `json:"stage"`
+			unpackStats
+		}
 		if err = json.Unmarshal(scanner.Bytes(), &event); err != nil {
 			parseErr = err
 			continue
@@ -466,6 +991,10 @@ func (op *conversion) run(ctx context.Context, exe, db string, stage func(string
 			stage(event.Stage)
 		case "result":
 			completed = true
+			if op.kind == "unpack" || op.kind == "update" || (op.kind == "export-xml" && (event.SkippedErrors > 0 || len(event.ErrorDetails) > 0)) {
+				stats := event.unpackStats
+				op.stats = &stats
+			}
 			if op.kind == "export-xml" {
 				stage("xml_cleanup")
 			}
@@ -522,12 +1051,26 @@ func (a *application) startConversion(op *conversion) {
 		settled := make(chan struct{})
 		a.runOnUI(func() {
 			a.conversion = nil
+			var updatedProject *syncclient.Project
 			if err == nil && op.kind == "unpack" {
 				next := a.config
 				next.Import = nil
 				err = saveConfig(a.dir, next)
 				if err == nil {
 					a.config = next
+				}
+			}
+			if err == nil && op.kind == "update" {
+				if idx := a.projectIndex(op.project); idx >= 0 {
+					p := a.config.Projects[idx]
+					updatedProject = &p
+					a.refreshPartialErrors(p.Name, p.Folder)
+					hasChanges := op.stats == nil || op.stats.Created > 0 || op.stats.Changed > 0 || op.stats.Removed > 0
+					if hasChanges && !p.DisableRemote {
+						if reqErr := a.db.RequestFullCheck(a.ctx, a.config, p); reqErr != nil {
+							a.errors.Error("Не удалось запросить синхронизацию после обновления CF/CFE", "project", p.Name, "error", reqErr)
+						}
+					}
 				}
 			}
 			a.updateConnectionControls()
@@ -547,14 +1090,44 @@ func (a *application) startConversion(op *conversion) {
 			}
 			if err != nil {
 				a.logConversionError(op, err)
+				var procErr *conversionProcessError
+				if !op.ignoreErrors && (op.kind == "unpack" || op.kind == "update" || op.kind == "edt") &&
+					errors.As(err, &procErr) && bytes.Contains(procErr.stderr, []byte("--ignore-errors")) {
+					prompt := formatCorruptEntriesPrompt(string(procErr.stderr))
+					if walk.MsgBox(a.window, "Повреждённые записи в CF/CFE", prompt, walk.MsgBoxYesNo|walk.MsgBoxIconWarning|walk.MsgBoxDefButton2) == walk.DlgCmdYes {
+						retry := *op
+						retry.ignoreErrors = true
+						retry.stats = nil
+						retry.started = time.Now()
+						retry.stage = "Распаковка с пропуском ошибок…"
+						a.startConversion(&retry)
+						return
+					}
+				}
 				a.displayError(err)
 				return
 			}
-			if op.kind != "pack" {
+			switch op.kind {
+			case "pack":
+				a.recordEvent(time.Now(), fmt.Sprintf("Собрано в %s за %s", op.container, syncclient.FormatDuration(time.Since(op.started))))
+			case "update":
+				a.recordSkippedUnpackErrors(op.stats)
+				a.recordEvent(time.Now(), formatUpdateResult(op.project, time.Since(op.started), op.stats))
+				if updatedProject != nil && updatedProject.EnableLocal && a.local != nil {
+					hasChanges := op.stats == nil || op.stats.Created > 0 || op.stats.Changed > 0 || op.stats.Removed > 0
+					if hasChanges {
+						a.local.check(updatedProject.LocalProjectID)
+					}
+				}
+			default:
+				a.recordSkippedUnpackErrors(op.stats)
 				elapsed := syncclient.FormatDuration(time.Since(op.started))
 				message := fmt.Sprintf("Распаковано в %s за %s", op.folder, elapsed)
 				if op.kind == "edt" {
 					message = fmt.Sprintf("Создан проект EDT в %s за %s", op.folder, elapsed)
+				}
+				if op.stats != nil && op.stats.SkippedErrors > 0 {
+					message += fmt.Sprintf(" (пропущено ошибок %d — часть метаданных может отсутствовать)", op.stats.SkippedErrors)
 				}
 				a.recordEvent(time.Now(), message)
 				if op.enableLocal || op.enableRemote {
@@ -566,8 +1139,6 @@ func (a *application) startConversion(op *conversion) {
 						a.showError(err)
 					}
 				}
-			} else {
-				a.recordEvent(time.Now(), fmt.Sprintf("Собрано в %s за %s", op.container, syncclient.FormatDuration(time.Since(op.started))))
 			}
 		})
 		select {

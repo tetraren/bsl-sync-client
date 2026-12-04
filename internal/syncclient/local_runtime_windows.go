@@ -203,6 +203,56 @@ func EffectiveJavaHeap(configured string) string {
 	return AutoJavaHeap()
 }
 
+func isOpenJ9Runtime(javaHome string) bool {
+	raw, err := os.ReadFile(filepath.Join(javaHome, "release"))
+	if err != nil {
+		return false
+	}
+	lower := strings.ToLower(string(raw))
+	return strings.Contains(lower, "openj9") || strings.Contains(lower, "semeru")
+}
+
+func buildAnalyzerJavaArgs(javaHome, jar, data, temp, managed, index, tokenFile, heap string, cpus int) ([]string, error) {
+	var javaArgs []string
+	if isOpenJ9Runtime(javaHome) {
+		scc := filepath.Join(data, "scc")
+		if err := os.MkdirAll(scc, 0700); err != nil {
+			return nil, err
+		}
+		javaArgs = append(javaArgs,
+			"-Xms128m",
+			"-Xmx"+heap,
+			"-XX:ActiveProcessorCount="+strconv.Itoa(cpus),
+			"-XX:+IdleTuningGcOnIdle",
+			"-XX:+IdleTuningCompactOnIdle",
+			"-XX:IdleTuningMinIdleWaitTime=30",
+			"-Xshareclasses:name=bsllsmod,cacheDir="+scc+",nonfatal",
+			"-Xscmx160m",
+			"-Xscmaxaot48m",
+		)
+	} else {
+		javaArgs = append(javaArgs,
+			"-XX:+UseCompactObjectHeaders",
+			"-Xmx"+heap,
+			"-XX:ActiveProcessorCount="+strconv.Itoa(cpus),
+		)
+	}
+	javaArgs = append(javaArgs,
+		"-Dserver.address=127.0.0.1",
+		"-Dserver.port=0",
+		"-Djava.io.tmpdir="+temp,
+		"-Duser.home="+data,
+		"--enable-native-access=ALL-UNNAMED",
+		"-jar", jar,
+		"mcp", "--protocol", "streamable", "--hub-managed",
+		"--hub-external-roots",
+		"--hub-workspace-root", managed,
+		"--hub-cache-root", index,
+		"--hub-control-token-file", tokenFile,
+	)
+	return javaArgs, nil
+}
+
 func EffectiveJavaCPUs(configured int) int {
 	if configured > 0 {
 		return configured
@@ -329,21 +379,9 @@ func StartLocalRuntime(parent context.Context, cfg RuntimeConfig) (*LocalRuntime
 	cpus := EffectiveJavaCPUs(cfg.JavaCPUs)
 	r.javaHeap = heap
 	r.javaCPUs = cpus
-	javaArgs := []string{
-		"-XX:+UseCompactObjectHeaders",
-		"-Xmx" + heap,
-		"-XX:ActiveProcessorCount=" + strconv.Itoa(cpus),
-		"-Dserver.address=127.0.0.1",
-		"-Dserver.port=0",
-		"-Djava.io.tmpdir=" + temp,
-		"-Duser.home=" + data,
-		"--enable-native-access=ALL-UNNAMED",
-		"-jar", jar,
-		"mcp", "--protocol", "streamable", "--hub-managed",
-		"--hub-external-roots",
-		"--hub-workspace-root", managed,
-		"--hub-cache-root", index,
-		"--hub-control-token-file", r.tokenFile,
+	javaArgs, err := buildAnalyzerJavaArgs(filepath.Join(exe, "java"), jar, data, temp, managed, index, r.tokenFile, heap, cpus)
+	if err != nil {
+		return nil, err
 	}
 	analyzer := exec.Command(java, javaArgs...)
 	analyzer.Dir = data

@@ -41,6 +41,16 @@ func (d *Database) CheckResume(ctx context.Context) error {
 	return err
 }
 
+func (d *Database) HasPendingUnpack(ctx context.Context) bool {
+	var pending bool
+	return d.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM unpack_project WHERE pending<>'')").Scan(&pending) == nil && pending
+}
+
+func (d *Database) ClearPendingUnpack(ctx context.Context) error {
+	_, err := d.db.ExecContext(ctx, "UPDATE unpack_project SET pending='' WHERE pending<>''")
+	return err
+}
+
 func OpenDatabase(name string) (*Database, error) {
 	store, err := projectindex.Open(name)
 	if err != nil {

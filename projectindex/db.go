@@ -16,7 +16,7 @@ import (
 //go:embed schema.sql
 var schema string
 
-const SchemaVersion = 3
+const SchemaVersion = 4
 
 func Open(name string) (*sql.DB, error) {
 	name, err := filepath.Abs(name)
@@ -93,6 +93,7 @@ func migrate(db *sql.DB) error {
 	case 1:
 		// A previously verified hash acquires a stamp on the next full reindex.
 	case 2:
+	case 3:
 	default:
 		return fmt.Errorf("неподдерживаемая версия SQLite Project Index %d", version)
 	}
@@ -101,9 +102,23 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
-	if _, err := tx.Exec(`CREATE TABLE unpack_project(root_id TEXT PRIMARY KEY, identity TEXT NOT NULL, pending TEXT NOT NULL DEFAULT '');
+	if version < 3 {
+		if _, err := tx.Exec(`CREATE TABLE unpack_project(
+			root_id TEXT PRIMARY KEY,
+			identity TEXT NOT NULL,
+			pending TEXT NOT NULL DEFAULT '',
+			partial_errors INTEGER NOT NULL DEFAULT 0,
+			partial_summary TEXT NOT NULL DEFAULT ''
+		);
 		CREATE TABLE unpack_files(root_id TEXT NOT NULL REFERENCES unpack_project(root_id), path TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY(root_id,path)) WITHOUT ROWID;
-		PRAGMA user_version=3`); err != nil {
+		PRAGMA user_version=4`); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if _, err := tx.Exec(`ALTER TABLE unpack_project ADD COLUMN partial_errors INTEGER NOT NULL DEFAULT 0;
+		ALTER TABLE unpack_project ADD COLUMN partial_summary TEXT NOT NULL DEFAULT '';
+		PRAGMA user_version=4`); err != nil {
 		return err
 	}
 	return tx.Commit()

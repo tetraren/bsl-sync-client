@@ -64,6 +64,7 @@ type application struct {
 	removalErrors map[string]string
 	reindexing    string
 	progress      map[string]syncclient.Progress
+	partialErrors map[string]int
 	model         *repoTableModel
 
 	window                          *walk.MainWindow
@@ -154,8 +155,10 @@ func run(startInTray bool) (runErr error) {
 		errors:        logger,
 		removals:      make(map[string]*activeRemoval),
 		removalErrors: make(map[string]string),
+		partialErrors: make(map[string]int),
 		model:         &repoTableModel{},
 	}
+	a.reconcileStaleImportOnStartup()
 	if err := a.createWindow(icon); err != nil {
 		return err
 	}
@@ -167,6 +170,7 @@ func run(startInTray bool) (runErr error) {
 	a.startLocalMCP()
 	a.restoreSession()
 	a.loadProgress()
+	a.loadPartialErrors()
 	a.updateLocalHeader()
 	a.updatePauseButton()
 	a.restartWorkers()
@@ -904,7 +908,7 @@ func (a *application) refreshList() {
 	for _, project := range a.config.Projects {
 		rows = append(rows, a.buildRepoRow(project))
 	}
-	if a.conversion != nil && a.conversion.kind != "pack" {
+	if a.conversion != nil && a.conversion.kind != "pack" && a.conversion.kind != "update" {
 		rows = append(rows, a.buildConversionRow())
 	}
 
@@ -963,11 +967,8 @@ func (a *application) showSelection() {
 		return
 	}
 	project := a.config.Projects[index]
-	value := project.Folder
 	progress := a.progress[project.Name]
-	if a.config.Paused && progress.FolderMissing && project.Removal == nil {
-		value += "  ·  " + syncclient.ErrFolderNotFound.Error()
-	}
+	value := formatRepoLocation(project.Folder, a.partialErrors[project.Name], a.config.Paused && progress.FolderMissing && project.Removal == nil)
 	_ = a.repoLocation.SetText(value)
 	a.repoLocation.SetToolTipText(value)
 	_ = a.repoLocation.Invalidate()

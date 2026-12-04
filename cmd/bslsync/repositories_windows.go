@@ -135,6 +135,7 @@ func (a *application) relocate() {
 	progress := a.progress[project.Name]
 	progress.FolderMissing = false
 	a.progress[project.Name] = progress
+	a.refreshPartialErrors(project.Name, next.Folder)
 	a.recordEvent(time.Now(), fmt.Sprintf("Новая папка репозитория [%s] → %s", project.Name, next.Folder))
 	a.restartWorkers()
 	a.refreshLocalProjects()
@@ -235,6 +236,7 @@ func (a *application) remove() {
 		}
 		a.config = next
 		delete(a.progress, project.Name)
+		delete(a.partialErrors, project.Name)
 		delete(a.localProgress, project.LocalProjectID)
 		delete(a.localTrackers, project.LocalProjectID)
 		a.refreshLocalProjects()
@@ -253,6 +255,7 @@ func (a *application) remove() {
 		}
 		a.config = next
 		delete(a.progress, project.Name)
+		delete(a.partialErrors, project.Name)
 		a.refreshList()
 		a.recordEvent(time.Now(), fmt.Sprintf("Репозиторий [%s] убран из списка", project.Name))
 		return
@@ -416,6 +419,7 @@ func (a *application) finishRemoval(project syncclient.Project, rem *activeRemov
 			a.config = next
 		}
 		delete(a.progress, project.Name)
+		delete(a.partialErrors, project.Name)
 		delete(a.localProgress, project.LocalProjectID)
 		delete(a.localTrackers, project.LocalProjectID)
 		delete(a.removalErrors, project.Name)
@@ -500,6 +504,7 @@ func (a *application) removeProjectLocalOnly(project syncclient.Project, serverS
 	}
 	a.config = next
 	delete(a.progress, current.Name)
+	delete(a.partialErrors, current.Name)
 	delete(a.localProgress, current.LocalProjectID)
 	delete(a.localTrackers, current.LocalProjectID)
 	delete(a.removalErrors, current.Name)

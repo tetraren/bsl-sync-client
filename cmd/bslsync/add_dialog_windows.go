@@ -156,6 +156,7 @@ func (a *application) registerProject(project syncclient.Project) error {
 		return err
 	}
 	a.config = next
+	a.refreshPartialErrors(project.Name, project.Folder)
 	a.recordEvent(time.Now(), fmt.Sprintf("Добавлен репозиторий [%s] (%s) — %s", project.Name, projectModeLabel(project), project.Folder))
 	a.startProject(project)
 	a.refreshLocalProjects()

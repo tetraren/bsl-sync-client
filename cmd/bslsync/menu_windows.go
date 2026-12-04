@@ -37,7 +37,14 @@ func (a *application) commands(add bool) []menuCommand {
 	i, _ := a.selected()
 	removing := i >= 0 && a.isRemoving(a.config.Projects[i].Name)
 	active := ready && i >= 0 && a.config.Projects[i].Removal == nil && !removing && a.config.Import == nil
-	canPack := active && caps.UnpackAvailable && !isEDTProject(a.config.Projects[i].Folder)
+	isEDT := i >= 0 && isEDTProject(a.config.Projects[i].Folder)
+	canContainerOp := active && caps.UnpackAvailable && !isEDT
+	updateHint := "Обновить XML-репозиторий из CF/CFE по сохранённым хешам, перезаписывая только изменившиеся файлы. Для проектов 1C:EDT недоступно."
+	packHint := "Собрать конфигурацию или расширение из XML-репозитория. Сборку проекта EDT выполняет 1C:EDT."
+	if !caps.UnpackAvailable {
+		updateHint = "Недоступно: рядом с программой не найден bslunpack.exe."
+		packHint = updateHint
+	}
 	removeLabel := "Убрать…"
 	removeHint := "Убрать репозиторий из списка. Локальные файлы на диске сохранятся."
 	if i >= 0 {
@@ -65,7 +72,8 @@ func (a *application) commands(add bool) []menuCommand {
 		{"Полная проверка изменений", "Сверить файлы с индексом и обновить состояние репозитория.", active, a.reindexSelected},
 		{"Переместить…", "Указать новую папку после переноса исходников на диске.", active, a.relocate},
 		{},
-		{"Собрать в CF/CFE…", "Собрать конфигурацию или расширение из XML-репозитория. Сборку проекта EDT выполняет 1C:EDT.", canPack, a.packSelected},
+		{"Обновить из CF/CFE…", updateHint, canContainerOp, a.updateFromContainer},
+		{"Собрать в CF/CFE…", packHint, canContainerOp, a.packSelected},
 		{},
 		{removeLabel, removeHint, ready && i >= 0, a.remove},
 	}

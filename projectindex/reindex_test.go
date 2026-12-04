@@ -230,3 +230,33 @@ func TestMigrationPreservesPendingAndRejectsFutureVersion(t *testing.T) {
 		t.Fatal(version, err)
 	}
 }
+
+func TestMigrateV3ToV4PreservesUnpackProject(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "v3.db")
+	db, err := Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`DROP TABLE unpack_files; DROP TABLE unpack_project;
+		CREATE TABLE unpack_project(root_id TEXT PRIMARY KEY, identity TEXT NOT NULL, pending TEXT NOT NULL DEFAULT '');
+		CREATE TABLE unpack_files(root_id TEXT NOT NULL REFERENCES unpack_project(root_id), path TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY(root_id,path)) WITHOUT ROWID;
+		INSERT INTO unpack_project VALUES('r1','cf:abc','');
+		PRAGMA user_version=3`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	db, err = Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var identity, summary string
+	var partial int
+	if err = db.QueryRow("SELECT identity,partial_errors,partial_summary FROM unpack_project WHERE root_id='r1'").Scan(&identity, &partial, &summary); err != nil {
+		t.Fatal(err)
+	}
+	if identity != "cf:abc" || partial != 0 || summary != "" {
+		t.Fatalf("got (%q, %d, %q), want (cf:abc, 0, '')", identity, partial, summary)
+	}
+}
