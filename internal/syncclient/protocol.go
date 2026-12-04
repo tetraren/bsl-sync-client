@@ -254,7 +254,7 @@ func httpsURL(raw string) (*url.URL, error) {
 func ValidateConnection(c Config) error {
 	hub, err := httpsURL(c.Hub)
 	if err != nil || !strings.HasSuffix(hub.Path, "/sync") {
-		return errors.New("адрес BSL Hub должен начинаться с https:// и оканчиваться на /sync")
+		return errors.New("адрес BSL Hub должен начинаться с https:// и оканчиваться на /bsl/sync")
 	}
 	return nil
 }

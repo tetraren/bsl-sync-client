@@ -21,12 +21,12 @@ func TestHubAddressResolvesBrowserLogin(t *testing.T) {
 		issuer := origin + "/casdoor"
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method + " " + r.URL.Path {
-		case "GET /sync":
+		case "GET /bsl/sync":
 			if r.Header.Get("Authorization") != "" {
 				t.Error("public metadata request contained an authorization header")
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"resource": origin + "/sync", "authorization_servers": []string{issuer},
+				"resource": origin + "/bsl/sync", "authorization_servers": []string{issuer},
 				"scopes_supported": []string{Scope}, "client_id": clientID, "hub_version": "0.3.7",
 			})
 		case "GET /casdoor/.well-known/openid-configuration":
@@ -61,7 +61,7 @@ func TestHubAddressResolvesBrowserLogin(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	config, err := discoverConnection(ctx, server.Client(), Config{Hub: server.URL + "/sync"})
+	config, err := discoverConnection(ctx, server.Client(), Config{Hub: server.URL + "/bsl/sync"})
 	if err != nil || config.Issuer != server.URL+"/casdoor" || config.ClientID != clientID || config.HubVersion != "0.3.7" {
 		t.Fatalf("could not resolve settings from the Hub address: %v", err)
 	}
