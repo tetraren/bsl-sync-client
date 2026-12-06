@@ -52,6 +52,26 @@ func TestConversionCommandArgs(t *testing.T) {
 			op:   conversion{kind: "export-xml", container: `C:\in\app.cf`, folder: `C:\tmp\xml`, ignoreErrors: true},
 			want: []string{"export-xml", `C:\in\app.cf`, `C:\tmp\xml`, "--ignore-errors", "--json-progress"},
 		},
+		{
+			name: "patch_with_merge_settings_and_cyrillic_paths",
+			op: conversion{
+				kind:          "patch",
+				folder:        `C:\dev\Мой проект`,
+				container:     `C:\out\патч конфы.cf`,
+				listFile:      `C:\tmp\список файлов.txt`,
+				mergeSettings: `C:\out\патч конфы.merge.xml`,
+				platform:      "8.3.27",
+				overwrite:     true,
+			},
+			want: []string{
+				"patch", `C:\dev\Мой проект`, `C:\out\патч конфы.cf`,
+				"--list-file", `C:\tmp\список файлов.txt`,
+				"--merge-settings", `C:\out\патч конфы.merge.xml`,
+				"--platform", "8.3.27",
+				"--force",
+				"--json-progress",
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

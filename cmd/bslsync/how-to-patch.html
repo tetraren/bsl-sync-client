@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Как применить патч конфигурации 1С — BSL Sync Client</title>
+  <style>
+    :root {
+      --bg: #f6f8fa;
+      --card: #ffffff;
+      --text: #1f2328;
+      --muted: #59636e;
+      --border: #d0d7de;
+      --accent: #0969da;
+      --accent-bg: #ddf4ff;
+      --warn-bg: #fff8c5;
+      --warn-border: #d4a72c;
+      --warn-text: #4d2d00;
+      --ok-bg: #dafbe1;
+      --ok-border: #2da44e;
+      --code-bg: #eff1f3;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 32px 20px 56px;
+      font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+    }
+    .container {
+      max-width: 860px;
+      margin: 0 auto;
+    }
+    header {
+      margin-bottom: 24px;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 26px;
+      font-weight: 600;
+    }
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 15px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px 24px;
+      margin-bottom: 18px;
+      box-shadow: 0 1px 2px rgba(31, 35, 40, 0.04);
+    }
+    h2 {
+      margin: 0 0 12px;
+      font-size: 19px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--accent-bg);
+      color: var(--accent);
+    }
+    ol {
+      margin: 0;
+      padding-left: 22px;
+    }
+    ol li {
+      margin-bottom: 10px;
+    }
+    ol li:last-child {
+      margin-bottom: 0;
+    }
+    ul {
+      margin: 8px 0 0;
+      padding-left: 20px;
+    }
+    ul li {
+      margin-bottom: 6px;
+    }
+    code {
+      background: var(--code-bg);
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-family: Consolas, "Cascadia Mono", monospace;
+      font-size: 0.92em;
+    }
+    .callout {
+      border-radius: 8px;
+      padding: 14px 16px;
+      margin-bottom: 18px;
+      border: 1px solid;
+    }
+    .callout-warn {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn-text);
+    }
+    .callout-ok {
+      background: var(--ok-bg);
+      border-color: var(--ok-border);
+    }
+    .callout-title {
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+    .files-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 12px;
+      margin-top: 10px;
+    }
+    .file-box {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      background: #fafbfc;
+    }
+    .file-box strong {
+      display: block;
+      margin-bottom: 4px;
+    }
+    .kbd {
+      display: inline-block;
+      padding: 1px 6px;
+      font-size: 12px;
+      font-family: Consolas, monospace;
+      background: #fff;
+      border: 1px solid var(--border);
+      border-bottom-width: 2px;
+      border-radius: 4px;
+    }
+    .tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+    .tab-btn {
+      padding: 8px 16px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .tab-panel {
+      display: none;
+    }
+    .tab-panel.active {
+      display: block;
+    }
+    footer {
+      margin-top: 24px;
+      color: var(--muted);
+      font-size: 13px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Как применить патч конфигурации в 1С</h1>
+      <p class="subtitle">Пошаговая инструкция по переносу изменений из BSL Sync Client в Конфигуратор 1С:Предприятие</p>
+    </header>
+
+    <div class="card">
+      <h2>Что входит в подготовленный патч</h2>
+      <p style="margin-top: 0;">После сборки патча рядом друг с другом создаются два файла с общим именем:</p>
+      <div class="files-grid">
+        <div class="file-box">
+          <strong><code>*.cf</code> или <code>*.cfe</code></strong>
+          Урезанный файл конфигурации (или расширения), в который попадают только затронутые объекты и только затронутые дочерние формы и макеты (нетронутые соседние формы и макеты исключены).
+        </div>
+        <div class="file-box">
+          <strong><code>*.merge.xml</code></strong>
+          Готовый файл настроек объединения для Конфигуратора 1С — защищает свойства корня конфигурации (<code>Configuration/Properties = DoNotMerge</code>) и <code>DefaultLanguage</code>, а также обеспечивает точечный перенос модулей форм (<code>Form = DoNotMerge</code>, <code>FormModule = GetFromSecondConfiguration</code>).
+        </div>
+      </div>
+    </div>
+
+    <div class="tabs" role="tablist">
+      <button class="tab-btn active" type="button" data-tab="cf">Основная конфигурация (.cf)</button>
+      <button class="tab-btn" type="button" data-tab="cfe">Расширение (.cfe)</button>
+    </div>
+
+    <div id="tab-cf" class="card tab-panel active">
+      <h2>Применение патча в основную конфигурацию <span class="badge">.cf</span></h2>
+      <ol>
+        <li>Перед объединением рекомендуется сохранить резервную копию базы или зафиксировать текущую версию в хранилище конфигурации.</li>
+        <li>В Конфигураторе откройте меню <strong>Конфигурация → Сравнить, объединить с конфигурацией из файла…</strong></li>
+        <li>Выберите подготовленный файл <code>*.cf</code>.</li>
+        <li>Если Конфигуратор предложит поставить конфигурацию на поддержку — выберите режим, соответствующий вашей политике разработки (обычно <strong>Нет</strong> для дорабатываемой конфигурации).</li>
+        <li>В открывшемся окне <strong>Сравнение, объединение с конфигурацией из файла</strong> нажмите внизу <strong>Действия → Загрузить настройки из файла…</strong></li>
+        <li>Выберите файл настроек <code>*.merge.xml</code>, созданный рядом с <code>*.cf</code>. В дереве автоматически будут отмечены только объекты патча.</li>
+        <li>Просмотрите отмеченные объекты и нажмите <strong>Выполнить</strong>.</li>
+        <li>Обновите конфигурацию базы данных (<span class="kbd">F7</span>).</li>
+        <li>Вернитесь в <strong>BSL Sync Client</strong> и нажмите <strong>Патч готов ▾ → ✓ Патч применён в 1С</strong> — точка отсчёта для объектов патча сдвинется на момент сборки.</li>
+      </ol>
+    </div>
+
+    <div id="tab-cfe" class="card tab-panel">
+      <h2>Применение патча в расширение конфигурации <span class="badge">.cfe</span></h2>
+      <ol>
+        <li>В Конфигураторе откройте <strong>Конфигурация → Расширения конфигурации</strong>.</li>
+        <li>Откройте нужное расширение (двойной клик по строке расширения — откроется окно дерева метаданных расширения).</li>
+        <li>В окне конфигурации расширения выберите <strong>Конфигурация → Сравнить, объединить с конфигурацией из файла…</strong></li>
+        <li>Выберите подготовленный файл <code>*.cfe</code>.</li>
+        <li>В окне сравнения и объединения нажмите <strong>Действия → Загрузить настройки из файла…</strong> и выберите файл <code>*.merge.xml</code>, созданный рядом с <code>*.cfe</code>.</li>
+        <li>Проверьте отмеченные объекты и нажмите <strong>Выполнить</strong>.</li>
+        <li>Сохраните расширение (<span class="kbd">F7</span> / обновление конфигурации БД).</li>
+        <li>Вернитесь в <strong>BSL Sync Client</strong> и нажмите <strong>Патч готов ▾ → ✓ Патч применён в 1С</strong>.</li>
+      </ol>
+    </div>
+
+    <div class="callout callout-warn">
+      <div class="callout-title">Важные ограничения и правила безопасности</div>
+      <ul>
+        <li><strong>Удаление объектов и файлов не поддерживается:</strong> схема частичных патчей предназначена только для добавления новых и изменения существующих объектов, форм, модулей и макетов. Удалённые в папке репозитория объекты, формы или макеты не включаются в патч — их необходимо удалить в Конфигураторе 1С вручную.</li>
+        <li><strong>Новые объекты и <code>Configuration.xml</code>:</strong> для добавления новых объектов отмечать <code>Описание конфигурации</code> (<code>Configuration.xml</code>) <strong>не требуется</strong> — <code>ibcmd-rs</code> автоматически читает полный <code>Configuration.xml</code> как индекс. Отмечайте <code>Configuration.xml</code> только если действительно меняли свойства самой конфигурации (версию, комментарий, основные роли/формы и т.д.).</li>
+        <li><strong>Выборочный перенос только модуля формы:</strong> если изменены и форма, и её модуль, а вы отметили только <code>Модуль</code>, загрузка <code>*.merge.xml</code> в Конфигураторе <strong>обязательна</strong> — именно настройки объединения отключают перенос <code>Form.xml</code> (<code>Form = DoNotMerge</code>) и переносят только <code>FormModule</code>.</li>
+        <li><strong>Объединение без <code>*.merge.xml</code>:</strong> если по какой-то причине вы выполняете сравнение и объединение без загрузки <code>*.merge.xml</code>, обязательно снимите флажок <strong>«Разрешить удаление объектов основной конфигурации»</strong> в Конфигураторе и снимите отметку со свойств корня конфигурации и <code>Языки</code>.</li>
+      </ul>
+    </div>
+
+    <div class="callout callout-ok">
+      <div class="callout-title">Полезно знать</div>
+      <ul>
+        <li><strong>Передумали после нажатия «Патч применён»?</strong> Например, откатили объединение в Конфигураторе. Откройте окно патча (или <strong>Действия → История патчей…</strong>) и нажмите <strong>«Вернуть в изменения»</strong> — объекты снова появятся в списке изменений без изменения файлов на диске.</li>
+        <li><strong>Новые правки после сборки патча не пропадут:</strong> при подтверждении фиксируются именно те версии файлов, которые реально вошли в собранный файл патча. Всё, что было изменено позже, останется в списке изменений.</li>
+        <li><strong>Проекты 1C:EDT:</strong> механизм патчей работает только для XML-выгрузок конфигураций (<code>.cf</code>) и расширений (<code>.cfe</code>). Для проектов EDT загрузка изменений выполняется напрямую из 1C:EDT.</li>
+      </ul>
+    </div>
+
+    <footer>BSL Sync Client · Памятка по применению патчей 1С · Иконки метаданных 1С © Журавлев Анатолий, CC BY 4.0</footer>
+  </div>
+
+  <script>
+    (function () {
+      const buttons = document.querySelectorAll('.tab-btn');
+      const panels = {
+        cf: document.getElementById('tab-cf'),
+        cfe: document.getElementById('tab-cfe')
+      };
+      function activate(key) {
+        if (!panels[key]) return;
+        buttons.forEach(function (b) {
+          b.classList.toggle('active', b.getAttribute('data-tab') === key);
+        });
+        Object.keys(panels).forEach(function (k) {
+          panels[k].classList.toggle('active', k === key);
+        });
+      }
+      buttons.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          activate(btn.getAttribute('data-tab'));
+        });
+      });
+      if (window.location.hash === '#cfe') {
+        activate('cfe');
+      }
+    })();
+  </script>
+</body>
+</html>

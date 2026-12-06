@@ -41,6 +41,8 @@ type conversion struct {
 	cache, overwrite, ignoreErrors          bool
 	enableLocal, enableRemote               bool
 	edtCLI, edtBase, edtTemp                string
+	mergeSettings, listFile, platform       string
+	patchHashes                             map[string]string
 	started                                 time.Time
 	stats                                   *unpackStats
 }
@@ -919,7 +921,7 @@ func (e *conversionProcessError) Unwrap() error { return e.cause }
 
 func (a *application) logConversionError(op *conversion, err error) {
 	source, target := op.container, op.folder
-	if op.kind == "pack" {
+	if op.kind == "pack" || op.kind == "patch" {
 		source, target = target, source
 	}
 	attrs := []any{"operation", op.kind, "source", source, "target", target}
@@ -938,12 +940,24 @@ func (op *conversion) commandArgs(db string) []string {
 		subcmd = "unpack"
 	}
 	args := []string{subcmd}
-	if op.kind == "pack" {
+	switch op.kind {
+	case "patch":
+		args = append(args, op.folder, op.container, "--list-file", op.listFile)
+		if op.mergeSettings != "" {
+			args = append(args, "--merge-settings", op.mergeSettings)
+		}
+		if op.platform != "" {
+			args = append(args, "--platform", op.platform)
+		}
+		if op.overwrite {
+			args = append(args, "--force")
+		}
+	case "pack":
 		args = append(args, op.folder, op.container)
 		if op.overwrite {
 			args = append(args, "--force")
 		}
-	} else {
+	default:
 		args = append(args, op.container, op.folder)
 		if op.cache && (op.kind == "unpack" || op.kind == "update") {
 			args = append(args, "--use-cache")
@@ -952,7 +966,7 @@ func (op *conversion) commandArgs(db string) []string {
 			args = append(args, "--ignore-errors")
 		}
 	}
-	if op.kind != "export-xml" {
+	if op.kind != "export-xml" && op.kind != "patch" {
 		args = append(args, "--db", db)
 	}
 	args = append(args, "--json-progress")
@@ -960,6 +974,9 @@ func (op *conversion) commandArgs(db string) []string {
 }
 
 func (op *conversion) run(ctx context.Context, exe, db string, stage func(string)) error {
+	if op.listFile != "" {
+		defer os.Remove(op.listFile)
+	}
 	args := op.commandArgs(db)
 	cmd := exec.CommandContext(ctx, exe, args...)
 	cmd.Dir = filepath.Dir(exe)
@@ -1025,6 +1042,9 @@ func (a *application) startConversion(op *conversion) {
 	dbPath := filepath.Join(a.dir, "sync.db")
 	a.recordEvent(time.Now(), op.stage+" "+op.container)
 	a.operations.Go(func() {
+		if op.listFile != "" {
+			defer os.Remove(op.listFile)
+		}
 		stage := func(stage string) {
 			if label := conversionStages[stage]; label != "" && a.ctx.Err() == nil {
 				a.runOnUI(func() { op.stage = label + "…"; a.refreshList() })
@@ -1108,15 +1128,31 @@ func (a *application) startConversion(op *conversion) {
 				return
 			}
 			switch op.kind {
+			case "patch":
+				elapsed := syncclient.FormatDuration(time.Since(op.started))
+				if idx := a.projectIndex(op.project); idx >= 0 && a.diff != nil {
+					p := a.config.Projects[idx]
+					if p.DiffID != "" {
+						if _, patchErr := a.diff.CreatePendingPatch(a.ctx, p.DiffID, op.container, op.mergeSettings, op.platform, op.patchHashes); patchErr != nil {
+							a.errors.Error("Не удалось сохранить подготовленный патч в diff.db", "project", p.Name, "error", patchErr)
+							a.showError(patchErr)
+						}
+					}
+				}
+				a.recordEvent(time.Now(), fmt.Sprintf("[%s] Собран патч %s (+ %s) за %s", op.project, op.container, filepath.Base(op.mergeSettings), elapsed))
+				a.refreshPatchState(op.project)
 			case "pack":
 				a.recordEvent(time.Now(), fmt.Sprintf("Собрано в %s за %s", op.container, syncclient.FormatDuration(time.Since(op.started))))
 			case "update":
 				a.recordSkippedUnpackErrors(op.stats)
 				a.recordEvent(time.Now(), formatUpdateResult(op.project, time.Since(op.started), op.stats))
-				if updatedProject != nil && updatedProject.EnableLocal && a.local != nil {
-					hasChanges := op.stats == nil || op.stats.Created > 0 || op.stats.Changed > 0 || op.stats.Removed > 0
-					if hasChanges {
-						a.local.check(updatedProject.LocalProjectID)
+				if updatedProject != nil {
+					a.recordPatchImportBaseline(*updatedProject)
+					if updatedProject.EnableLocal && a.local != nil {
+						hasChanges := op.stats == nil || op.stats.Created > 0 || op.stats.Changed > 0 || op.stats.Removed > 0
+						if hasChanges {
+							a.local.check(updatedProject.LocalProjectID)
+						}
 					}
 				}
 			default:
@@ -1137,6 +1173,8 @@ func (a *application) startConversion(op *conversion) {
 					}
 					if err != nil {
 						a.showError(err)
+					} else if op.kind == "unpack" {
+						a.recordPatchImportBaseline(project)
 					}
 				}
 			}

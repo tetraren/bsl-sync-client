@@ -47,12 +47,42 @@ func (m *repoTableModel) Value(row, col int) any {
 	}
 }
 
+// setRows updates the table model and returns true when the row structure
+// (count or project order) changed so the caller should restore selection.
+// When only cell values changed, PublishRowsChanged triggers LVM_REDRAWITEMS
+// directly without PublishRowsReset's LVSICF_NOINVALIDATEALL repaint drop.
 func (m *repoTableModel) setRows(rows []repoRow) bool {
 	if slices.Equal(m.rows, rows) {
 		return false
 	}
+	if len(m.rows) == len(rows) {
+		sameOrder := true
+		first, last := -1, -1
+		for i := range rows {
+			if m.rows[i].ProjectName != rows[i].ProjectName {
+				sameOrder = false
+				break
+			}
+			if m.rows[i] != rows[i] {
+				if first < 0 {
+					first = i
+				}
+				last = i
+			}
+		}
+		if sameOrder {
+			m.rows = rows
+			if first >= 0 {
+				m.PublishRowsChanged(first, last)
+			}
+			return false
+		}
+	}
 	m.rows = rows
 	m.PublishRowsReset()
+	if len(rows) > 0 {
+		m.PublishRowsChanged(0, len(rows)-1)
+	}
 	return true
 }
 
@@ -120,6 +150,15 @@ func (a *application) buildRepoRow(project syncclient.Project) repoRow {
 		row.Status = parts[0]
 		for _, p := range parts[1:] {
 			row.Status += "  ·  " + p
+		}
+	}
+
+	if st, ok := a.patchStates[project.Name]; ok && st.isMD && project.Removal == nil && !a.isRemoving(project.Name) {
+		switch {
+		case st.pending != nil:
+			row.Status += "  ·  патч готов"
+		case st.objectCount > 0:
+			row.Status += fmt.Sprintf("  ·  изм.: %d", st.objectCount)
 		}
 	}
 

@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"bsl-sync-client/internal/patchdiff"
 	"bsl-sync-client/internal/syncclient"
 	"github.com/lxn/walk"
 	d "github.com/lxn/walk/declarative"
@@ -48,6 +49,7 @@ type application struct {
 	exe         string
 	config      syncclient.Config
 	db          *syncclient.Database
+	diff        *patchdiff.Store
 	errors      *slog.Logger
 	oauth       *syncclient.OAuth
 	signed      bool
@@ -65,13 +67,15 @@ type application struct {
 	reindexing    string
 	progress      map[string]syncclient.Progress
 	partialErrors map[string]int
+	patchStates   map[string]repoPatchState
+	patchSem      chan struct{}
 	model         *repoTableModel
 
 	window                          *walk.MainWindow
 	tray                            *walk.NotifyIcon
 	exit                            bool
-	session                         *walk.Label
-	localSession                    *walk.Label
+	session                         *walk.TextLabel
+	localSession                    *walk.TextLabel
 	sign, copyMCPButton, pause      *walk.PushButton
 	openFolderButton                *walk.PushButton
 	table                           *walk.TableView
@@ -79,7 +83,7 @@ type application struct {
 	journal                         *walk.TextEdit
 	events                          []string
 	lastJournalError                string
-	addButton, actionsButton, check *walk.PushButton
+	addButton, actionsButton, check, patchButton *walk.PushButton
 	statusBarItem                   *walk.StatusBarItem
 	statusHint                      string
 	conversion                      *conversion
@@ -139,6 +143,11 @@ func run(startInTray bool) (runErr error) {
 		return fmt.Errorf("не удалось открыть локальную базу: %w", err)
 	}
 	defer db.Close()
+	diffStore, err := patchdiff.Open(filepath.Join(dir, "diff.db"))
+	if err != nil {
+		return fmt.Errorf("не удалось открыть базу изменений diff.db: %w", err)
+	}
+	defer diffStore.Close()
 	// rsrc assigns ID 1 to the manifest and ID 2 to the icon group.
 	icon, err := walk.NewIconFromResourceId(2)
 	if err != nil {
@@ -152,10 +161,13 @@ func run(startInTray bool) (runErr error) {
 		exe:           exe,
 		config:        config,
 		db:            db,
+		diff:          diffStore,
 		errors:        logger,
 		removals:      make(map[string]*activeRemoval),
 		removalErrors: make(map[string]string),
 		partialErrors: make(map[string]int),
+		patchStates:   make(map[string]repoPatchState),
+		patchSem:      make(chan struct{}, 1),
 		model:         &repoTableModel{},
 	}
 	a.reconcileStaleImportOnStartup()
@@ -176,6 +188,7 @@ func run(startInTray bool) (runErr error) {
 	a.restartWorkers()
 	a.resumePendingRemovals()
 	a.checkInactiveFolders()
+	a.refreshAllPatchStates()
 	if !startInTray {
 		a.show()
 	}
@@ -202,6 +215,7 @@ func run(startInTray bool) (runErr error) {
 			a.local.stopRuntime()
 		}
 		_ = a.tray.Dispose()
+		_ = diffStore.Close()
 		_ = db.Close()
 		_ = windows.CloseHandle(lock)
 		os.Exit(0)
@@ -264,11 +278,20 @@ func (a *application) createWindow(icon *walk.Icon) error {
 				Layout: d.VBox{Margins: d.Margins{Left: 10, Top: 6, Right: 10, Bottom: 8}, Spacing: 6},
 				Children: []d.Widget{
 					d.Composite{Layout: d.HBox{MarginsZero: true, Spacing: 8}, Children: []d.Widget{
-						d.Label{AssignTo: &a.localSession, Text: "Локальный MCP: проверка…"},
-						d.HSpacer{},
+						d.TextLabel{
+							AssignTo:      &a.localSession,
+							Text:          "Локальный MCP: проверка…",
+							MinSize:       d.Size{Width: 260},
+							StretchFactor: 1000,
+							NoPrefix:      true,
+							TextAlignment: d.AlignHNearVNear,
+						},
 						d.PushButton{
 							AssignTo:    &a.copyMCPButton,
 							Text:        "Копировать URL",
+							MinSize:     d.Size{Width: 112},
+							MaxSize:     d.Size{Width: 112},
+							Alignment:   d.AlignHNearVNear,
 							ToolTipText: "Скопировать адрес локального MCP (Streamable HTTP) в буфер обмена.",
 							OnClicked: func() {
 								url := a.config.LocalMCPURL()
@@ -282,16 +305,26 @@ func (a *application) createWindow(icon *walk.Icon) error {
 							Text:        "Настройки…",
 							ToolTipText: "Настроить локальный MCP, адрес сервера BSL Hub, интервал проверки и импорт CF/CFE.",
 							MinSize:     d.Size{Width: 96},
+							MaxSize:     d.Size{Width: 96},
+							Alignment:   d.AlignHNearVNear,
 							OnClicked:   a.openSettings,
 						},
 					}},
 					d.Composite{Layout: d.HBox{MarginsZero: true, Spacing: 8}, Children: []d.Widget{
-						d.Label{AssignTo: &a.session, Text: "Сервер BSL Hub: проверка…"},
-						d.HSpacer{},
+						d.TextLabel{
+							AssignTo:      &a.session,
+							Text:          "Сервер BSL Hub: проверка…",
+							MinSize:       d.Size{Width: 260},
+							StretchFactor: 1000,
+							NoPrefix:      true,
+							TextAlignment: d.AlignHNearVNear,
+						},
 						d.PushButton{
 							AssignTo:  &a.sign,
 							Text:      "Войти",
 							MinSize:   d.Size{Width: 96},
+							MaxSize:   d.Size{Width: 96},
+							Alignment: d.AlignHNearVNear,
 							OnClicked: a.toggleSignIn,
 						},
 					}},
@@ -352,7 +385,15 @@ func (a *application) createWindow(icon *walk.Icon) error {
 								d.PushButton{
 									AssignTo:  &a.check,
 									Text:      "Проверить сейчас",
+									MinSize:   d.Size{Width: 118},
 									OnClicked: a.requestCheck,
+								},
+								d.PushButton{
+									AssignTo:  &a.patchButton,
+									Text:      "Патч.cf",
+									MinSize:   d.Size{Width: 108},
+									Visible:   false,
+									OnClicked: a.onPatchButtonClicked,
 								},
 								d.HSpacer{},
 								d.PushButton{
@@ -824,6 +865,7 @@ func (a *application) startProject(project syncclient.Project) {
 				if a.tasks[project.Name] != job {
 					return
 				}
+				prevRev := job.progress.Revision
 				job.progress = progress
 				a.progress[project.Name] = progress
 				if progress.LoginRequired && a.signed && !a.busy {
@@ -831,6 +873,9 @@ func (a *application) startProject(project syncclient.Project) {
 					a.updateSession("Сервер BSL Hub: требуется повторный вход (OAuth)")
 					a.restartWorkers()
 					return
+				}
+				if progress.Revision != prevRev {
+					a.refreshPatchState(project.Name)
 				}
 				a.refreshList()
 			})
@@ -964,6 +1009,7 @@ func (a *application) showSelection() {
 		}
 		_ = a.repoLocation.SetText(msg)
 		a.repoLocation.SetToolTipText("")
+		a.updatePatchButton()
 		return
 	}
 	project := a.config.Projects[index]
@@ -972,6 +1018,7 @@ func (a *application) showSelection() {
 	_ = a.repoLocation.SetText(value)
 	a.repoLocation.SetToolTipText(value)
 	_ = a.repoLocation.Invalidate()
+	a.updatePatchButton()
 }
 
 func (a *application) requestCheck() {
@@ -980,6 +1027,7 @@ func (a *application) requestCheck() {
 		return
 	}
 	project := a.config.Projects[index]
+	a.refreshPatchState(project.Name)
 	if project.EnableLocal && job == nil {
 		a.local.check(project.LocalProjectID)
 		a.recordEvent(time.Now(), fmt.Sprintf("Запрошена проверка изменений [%s] (локальный MCP)", project.Name))

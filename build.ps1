@@ -26,6 +26,7 @@ try {
     [void][IO.Directory]::CreateDirectory($OutputDirectory)
     & $GoExecutable build -mod=readonly -trimpath -ldflags '-H=windowsgui -s -w' -o (Join-Path $OutputDirectory 'BSLSyncClient.exe') .\cmd\bslsync
     if ($LASTEXITCODE -ne 0) { throw 'BSL Sync Client build failed.' }
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'cmd\bslsync\how-to-patch.html') -Destination (Join-Path $OutputDirectory 'how-to-patch.html') -Force
 } finally {
     $env:GOOS, $env:GOARCH, $env:CGO_ENABLED = $bslBuildEnv
     if ($bslResourceOwned -and (Test-Path -LiteralPath $bslManifest)) { Remove-Item -LiteralPath $bslManifest }

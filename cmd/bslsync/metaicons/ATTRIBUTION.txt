@@ -1,0 +1,3 @@
+Иконки метаданных 1С © 2026 Журавлев Анатолий (https://github.com/Heart-Machine/1c-metadata-icons)
+Лицензия: Creative Commons Attribution 4.0 International (CC BY 4.0)
+Полный текст лицензии находится в файле LICENSE в этой папке.

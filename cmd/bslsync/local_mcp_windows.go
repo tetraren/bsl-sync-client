@@ -158,6 +158,7 @@ func (c *localClient) run(ctx context.Context) {
 	var runtime *syncclient.LocalRuntime
 	var activeCfg syncclient.RuntimeConfig
 	var retryAt time.Time
+	var lastStartFailed bool
 	stop := func() {
 		for _, worker := range workers {
 			worker.cancel()
@@ -205,6 +206,7 @@ func (c *localClient) run(ctx context.Context) {
 			publishStatus(localRuntimeInfo{message: "Перезапуск с новыми параметрами…"})
 			stop()
 			retryAt = time.Time{}
+			lastStartFailed = false
 		}
 		for id, worker := range workers {
 			if paused || slices.Contains(removals, id) || !sameLocalBinding(projects[id], worker.project) {
@@ -227,6 +229,7 @@ func (c *localClient) run(ctx context.Context) {
 				stop()
 			}
 			retryAt = time.Time{}
+			lastStartFailed = false
 			caps := syncclient.DetectLocalCapabilities(desiredCfg.ExecutableDir)
 			if !caps.Available {
 				publishStatus(localRuntimeInfo{message: "Недоступен (нет: " + strings.Join(caps.Missing, ", ") + ")"})
@@ -234,13 +237,24 @@ func (c *localClient) run(ctx context.Context) {
 				publishStatus(localRuntimeInfo{message: "Готов к запуску (нет подключённых проектов)"})
 			}
 		case runtime == nil && !time.Now().Before(retryAt):
-			publishStatus(localRuntimeInfo{message: "Запуск BSL Hub и bslls-sqlite…"})
+			caps := syncclient.DetectLocalCapabilities(desiredCfg.ExecutableDir)
+			if !caps.Available {
+				lastStartFailed = true
+				publishStatus(localRuntimeInfo{message: "Недоступен (нет: " + strings.Join(caps.Missing, ", ") + ")"})
+				retryAt = time.Now().Add(10 * time.Second)
+				break
+			}
+			if !lastStartFailed {
+				publishStatus(localRuntimeInfo{message: "Запуск BSL Hub и bslls-sqlite…"})
+			}
 			started, err := syncclient.StartLocalRuntime(ctx, desiredCfg)
 			if err != nil {
+				lastStartFailed = true
 				publishStatus(localRuntimeInfo{message: "Ошибка запуска", err: err})
 				retryAt = time.Now().Add(10 * time.Second)
 				break
 			}
+			lastStartFailed = false
 			if ctx.Err() != nil {
 				started.Stop()
 				break

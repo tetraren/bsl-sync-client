@@ -214,6 +214,7 @@ type Project struct {
 	Name           string   `json:"name"`
 	Folder         string   `json:"folder"`
 	FolderID       string   `json:"folderId,omitempty"`
+	DiffID         string   `json:"diffId,omitempty"`
 	Removal        *Removal `json:"removal,omitempty"`
 	LocalProjectID string   `json:"localProjectId,omitempty"`
 	EnableLocal    bool     `json:"enableLocal,omitempty"`

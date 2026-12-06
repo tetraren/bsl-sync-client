@@ -51,6 +51,51 @@ func (d *Database) ClearPendingUnpack(ctx context.Context) error {
 	return err
 }
 
+// ReadUnpackFiles returns the relative path -> sha256 map saved during CF/CFE
+// unpack/update for rootID in sync.db.
+func (d *Database) ReadUnpackFiles(ctx context.Context, rootID string) (map[string]string, error) {
+	if d == nil || d.db == nil || rootID == "" {
+		return nil, nil
+	}
+	rows, err := d.db.QueryContext(ctx, "SELECT path, sha256 FROM unpack_files WHERE root_id = ?", rootID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	files := make(map[string]string)
+	for rows.Next() {
+		var rel, hash string
+		if err := rows.Scan(&rel, &hash); err != nil {
+			return nil, err
+		}
+		files[rel] = hash
+	}
+	return files, rows.Err()
+}
+
+// ReadObservations loads cached file metadata and SHA-256 hashes from sync.db
+// fs_observations for rootID so directory diff scans can skip unchanged files.
+func (d *Database) ReadObservations(ctx context.Context, rootID string) (map[string]projectindex.File, error) {
+	if d == nil || d.db == nil || rootID == "" {
+		return nil, nil
+	}
+	rows, err := d.db.QueryContext(ctx, "SELECT path, size, mtime_ns, sha256, stamp FROM fs_observations WHERE root_id = ?", rootID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	known := make(map[string]projectindex.File)
+	for rows.Next() {
+		var rel string
+		var f projectindex.File
+		if err := rows.Scan(&rel, &f.Size, &f.MtimeNS, &f.SHA256, &f.Stamp); err != nil {
+			return nil, err
+		}
+		known[rel] = f
+	}
+	return known, rows.Err()
+}
+
 func OpenDatabase(name string) (*Database, error) {
 	store, err := projectindex.Open(name)
 	if err != nil {

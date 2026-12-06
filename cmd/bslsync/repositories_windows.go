@@ -139,6 +139,7 @@ func (a *application) relocate() {
 	a.recordEvent(time.Now(), fmt.Sprintf("Новая папка репозитория [%s] → %s", project.Name, next.Folder))
 	a.restartWorkers()
 	a.refreshLocalProjects()
+	a.refreshPatchState(next.Name)
 }
 
 // Active workers check their roots on startup. Check here if syncing is inactive.
@@ -239,6 +240,7 @@ func (a *application) remove() {
 		delete(a.partialErrors, project.Name)
 		delete(a.localProgress, project.LocalProjectID)
 		delete(a.localTrackers, project.LocalProjectID)
+		a.forgetPatchState(project)
 		a.refreshLocalProjects()
 		a.recordEvent(time.Now(), fmt.Sprintf("Локальный проект [%s] отключён", project.Name))
 		return
@@ -256,6 +258,7 @@ func (a *application) remove() {
 		a.config = next
 		delete(a.progress, project.Name)
 		delete(a.partialErrors, project.Name)
+		a.forgetPatchState(project)
 		a.refreshList()
 		a.recordEvent(time.Now(), fmt.Sprintf("Репозиторий [%s] убран из списка", project.Name))
 		return
@@ -423,6 +426,7 @@ func (a *application) finishRemoval(project syncclient.Project, rem *activeRemov
 		delete(a.localProgress, project.LocalProjectID)
 		delete(a.localTrackers, project.LocalProjectID)
 		delete(a.removalErrors, project.Name)
+		a.forgetPatchState(project)
 		if elapsed := time.Since(rem.startedAt); elapsed >= 2*time.Second {
 			a.recordEvent(time.Now(), fmt.Sprintf("[%s] Сервер: репозиторий удалён за %s", project.Name, syncclient.FormatDuration(elapsed)))
 		} else {
@@ -508,6 +512,7 @@ func (a *application) removeProjectLocalOnly(project syncclient.Project, serverS
 	delete(a.localProgress, current.LocalProjectID)
 	delete(a.localTrackers, current.LocalProjectID)
 	delete(a.removalErrors, current.Name)
+	a.forgetPatchState(current)
 
 	forgetErr := a.db.ForgetProject(a.ctx, a.config, current)
 	if serverStillDeleting {

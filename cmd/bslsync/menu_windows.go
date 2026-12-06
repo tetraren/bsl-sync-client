@@ -74,6 +74,11 @@ func (a *application) commands(add bool) []menuCommand {
 		{},
 		{"Обновить из CF/CFE…", updateHint, canContainerOp, a.updateFromContainer},
 		{"Собрать в CF/CFE…", packHint, canContainerOp, a.packSelected},
+		{"История патчей…", "Просмотреть применённые патчи или вернуть их в список изменений.", active && !isEDT, func() {
+			if idx, _ := a.selected(); idx >= 0 {
+				a.openPatchHistoryDialog(a.config.Projects[idx])
+			}
+		}},
 		{},
 		{removeLabel, removeHint, ready && i >= 0, a.remove},
 	}
@@ -100,7 +105,10 @@ var menuProc = syscall.NewCallback(func(hwnd win.HWND, msg uint32, w, l uintptr)
 })
 
 func (a *application) popup(add bool, x, y int32) {
-	items := a.commands(add)
+	a.popupMenu(a.commands(add), x, y)
+}
+
+func (a *application) popupMenu(items []menuCommand, x, y int32) {
 	menu := win.CreatePopupMenu()
 	if menu == 0 {
 		return
