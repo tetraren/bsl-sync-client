@@ -36,4 +36,5 @@ jobs:
           files: |
             dist/BSLSyncClient.exe
             dist/BSLSyncClient.exe.sha256
+            dist/how-to-patch.html
           generate_release_notes: true
