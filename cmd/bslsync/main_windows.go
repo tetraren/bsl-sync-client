@@ -953,7 +953,7 @@ func (a *application) refreshList() {
 	for _, project := range a.config.Projects {
 		rows = append(rows, a.buildRepoRow(project))
 	}
-	if a.conversion != nil && a.conversion.kind != "pack" && a.conversion.kind != "update" {
+	if a.conversion != nil && a.conversion.kind != "pack" && a.conversion.kind != "update" && a.conversion.kind != "patch" {
 		rows = append(rows, a.buildConversionRow())
 	}
 

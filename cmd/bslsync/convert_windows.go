@@ -1034,6 +1034,11 @@ func (op *conversion) run(ctx context.Context, exe, db string, stage func(string
 }
 
 func (a *application) startConversion(op *conversion) {
+	singleRepo := op.kind == "patch"
+	var prevProjectDone <-chan struct{}
+	if singleRepo {
+		prevProjectDone = a.stopProject(op.project)
+	}
 	a.conversion = op
 	a.updateConnectionControls()
 	a.updatePauseButton()
@@ -1055,8 +1060,18 @@ func (a *application) startConversion(op *conversion) {
 			timing = newEDTTiming(op, stage)
 			timing.next("wait_exchange")
 		}
-		release := a.db.PauseExchange()
-		defer release()
+		if singleRepo {
+			if prevProjectDone != nil {
+				select {
+				case <-prevProjectDone:
+				case <-a.ctx.Done():
+					return
+				}
+			}
+		} else {
+			release := a.db.PauseExchange()
+			defer release()
+		}
 		var err error
 		var timingErr error
 		if op.kind == "edt" {
@@ -1095,7 +1110,14 @@ func (a *application) startConversion(op *conversion) {
 			}
 			a.updateConnectionControls()
 			a.updatePauseButton()
-			a.restartWorkers()
+			if singleRepo {
+				if idx := a.projectIndex(op.project); idx >= 0 {
+					a.startProject(a.config.Projects[idx])
+				}
+				a.refreshList()
+			} else {
+				a.restartWorkers()
+			}
 			close(settled)
 			if timing != nil {
 				at := timing.Started

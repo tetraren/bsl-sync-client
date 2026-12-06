@@ -269,7 +269,7 @@ func (a *application) runPatchSelectionDialog(project syncclient.Project, info p
 
 	spec := d.Dialog{
 		AssignTo:      &dlg,
-		Title:         fmt.Sprintf("Подготовка патча (%s) — %s", info.Ext, project.Name),
+		Title:         fmt.Sprintf("Подготовка патча (%s) — %s [EXPERIMENTAL]", info.Ext, project.Name),
 		Icon:          a.window.Icon(),
 		MinSize:       d.Size{Width: 620, Height: 480},
 		Size:          d.Size{Width: 680, Height: 540},

@@ -120,7 +120,7 @@ func (a *application) buildRepoRow(project syncclient.Project) repoRow {
 		parts = append(parts, "Сверка локального индекса…")
 	case a.conversion != nil && project.Name == a.conversion.project:
 		parts = append(parts, a.conversion.stage)
-	case a.config.Import != nil || a.conversion != nil || a.config.Paused:
+	case a.config.Import != nil || (a.conversion != nil && a.conversion.kind != "patch") || a.config.Paused:
 		parts = append(parts, "На паузе")
 	default:
 		if project.EnableLocal {
