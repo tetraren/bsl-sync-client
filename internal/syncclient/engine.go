@@ -416,7 +416,7 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 	attached := false
 	if full {
 		showStage(progress, "Подготовка локального индекса…")
-		files, dirs, scanErr := e.scanLocal(ctx, rootID, root, prior, touches, func(message string) {
+		files, dirs, scanErr := e.scanLocal(ctx, rootID, root, project.Kind, prior, touches, func(message string) {
 			showStage(progress, message)
 		})
 		if ctx.Err() != nil {
@@ -442,7 +442,7 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 		observed := make(map[string]fileState)
 		before := make(map[string]fileState, len(touches))
 		for name := range touches {
-			if !selectedFile(name) {
+			if !selectedFileForKind(name, project.Kind) {
 				continue
 			}
 			if old, ok := cache.files[name]; ok {

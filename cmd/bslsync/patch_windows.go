@@ -81,7 +81,7 @@ func (a *application) refreshPatchState(projectName string) {
 		a.updatePatchButton()
 		return
 	}
-	if isEDTProject(project.Folder) {
+	if isEDTProject(project.Folder) || project.IsPlatformHelp() {
 		a.patchStates[project.Name] = repoPatchState{loaded: true, isMD: false}
 		a.updatePatchButton()
 		return
@@ -190,7 +190,7 @@ func (a *application) computeRepoPatchState(ctx context.Context, project synccli
 
 // recordPatchImportBaseline updates diff.db after CF/CFE import or update.
 func (a *application) recordPatchImportBaseline(project syncclient.Project) {
-	if a.diff == nil || isEDTProject(project.Folder) {
+	if a.diff == nil || isEDTProject(project.Folder) || project.IsPlatformHelp() {
 		return
 	}
 	if project.DiffID == "" {
@@ -254,7 +254,7 @@ func (a *application) updatePatchButton() {
 		return
 	}
 	project := a.config.Projects[idx]
-	if project.Removal != nil || a.isRemoving(project.Name) || isEDTProject(project.Folder) {
+	if project.Removal != nil || a.isRemoving(project.Name) || isEDTProject(project.Folder) || project.IsPlatformHelp() {
 		setVis(false)
 		return
 	}
@@ -386,7 +386,7 @@ func (a *application) openPatchFlow(project syncclient.Project) {
 	if a.diff == nil {
 		return
 	}
-	if isEDTProject(project.Folder) {
+	if isEDTProject(project.Folder) || project.IsPlatformHelp() {
 		walk.MsgBox(a.window, title, "Патчи поддерживаются только для XML-репозиториев CF/CFE. Для проектов EDT перенос выполняется через 1C:EDT.", walk.MsgBoxIconInformation)
 		return
 	}

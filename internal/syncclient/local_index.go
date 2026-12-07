@@ -120,9 +120,13 @@ func (f fileState) observation() projectindex.File {
 	return projectindex.File{Size: f.Size, MtimeNS: f.Mtime, SHA256: f.Hash, Stamp: f.Stamp}
 }
 
-func (e *Engine) scanLocal(ctx context.Context, rootID string, root *os.Root, prior map[string]fileState,
+func (e *Engine) scanLocal(ctx context.Context, rootID string, root *os.Root, kind string, prior map[string]fileState,
 	touches map[string]bool, stage func(string)) (map[string]fileState, map[string]bool, error) {
-	known, err := projectindex.Snapshot(ctx, e.db.db, rootID, selectedFile)
+	filter := selectedFile
+	if kind == ProjectKindPlatformHelp {
+		filter = IsPlatformHelpFile
+	}
+	known, err := projectindex.Snapshot(ctx, e.db.db, rootID, filter)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -139,7 +143,7 @@ func (e *Engine) scanLocal(ctx context.Context, rootID string, root *os.Root, pr
 	} else {
 		stage("Индексация файлов…")
 	}
-	return scanFolderUsing(ctx, root, known)
+	return scanFolderForKind(ctx, root, known, kind)
 }
 
 func compareTouched(local, acknowledged map[string]fileState, touched map[string]bool) []batchChange {

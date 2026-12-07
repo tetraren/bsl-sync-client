@@ -213,6 +213,7 @@ type Project struct {
 	Registration   string   `json:"registration,omitempty"`
 	Name           string   `json:"name"`
 	Folder         string   `json:"folder"`
+	Kind           string   `json:"kind,omitempty"`
 	FolderID       string   `json:"folderId,omitempty"`
 	DiffID         string   `json:"diffId,omitempty"`
 	Removal        *Removal `json:"removal,omitempty"`
@@ -220,6 +221,8 @@ type Project struct {
 	EnableLocal    bool     `json:"enableLocal,omitempty"`
 	DisableRemote  bool     `json:"disableRemote,omitempty"`
 }
+
+func (p Project) IsPlatformHelp() bool { return p.Kind == ProjectKindPlatformHelp }
 
 type Removal struct {
 	Hub     string `json:"hub"`
@@ -233,6 +236,9 @@ func ValidateProject(p Project) error {
 	}
 	if !filepath.IsAbs(p.Folder) || filepath.Dir(filepath.Clean(p.Folder)) == filepath.Clean(p.Folder) {
 		return errors.New("выберите отдельную папку исходников")
+	}
+	if p.Kind != "" && p.Kind != ProjectKindPlatformHelp {
+		return errors.New("в настройках указан неподдерживаемый тип репозитория")
 	}
 	if (p.EnableLocal || p.LocalProjectID != "") && !ValidLocalProjectID(p.LocalProjectID) {
 		return errors.New("в настройках указан недопустимый идентификатор локального проекта")
@@ -339,6 +345,9 @@ func edtDescriptor(name string) bool {
 }
 
 func fileLimit(name string) int64 {
+	if IsPlatformHelpFile(name) {
+		return maxXMLBytes
+	}
 	if edtDescriptor(name) || strings.EqualFold(name, "DT-INF/PROJECT.PMF") {
 		return maxXMLBytes
 	}

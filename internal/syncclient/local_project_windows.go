@@ -61,6 +61,12 @@ func (r *LocalRuntime) WatchLocalProject(ctx context.Context, p Project, fullChe
 			}
 			if err == nil && closeWatch == nil {
 				closeWatch, err = projectindex.WatchTree(ctx, canonical, func(name string, modified bool) {
+					if p.IsPlatformHelp() {
+						if IsPlatformHelpFile(name) {
+							notes.mark(name)
+						}
+						return
+					}
 					if changed, keep := localChangedPath(name, modified); keep {
 						notes.mark(changed)
 					}
@@ -90,7 +96,7 @@ func (r *LocalRuntime) WatchLocalProject(ctx context.Context, p Project, fullChe
 		if closeWatch != nil && !now.Before(retryAt) {
 			var err error
 			if !registered {
-				err = r.PutProject(ctx, p.LocalProjectID, p.Name, rootPath)
+				err = r.PutProject(ctx, p.LocalProjectID, p.Name, rootPath, p.Kind)
 				registered = err == nil
 				if registered {
 					nextPoll = now.Add(300 * time.Millisecond)

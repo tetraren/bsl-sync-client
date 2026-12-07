@@ -88,16 +88,21 @@ func (m *repoTableModel) setRows(rows []repoRow) bool {
 
 func projectModeLabel(project syncclient.Project) string {
 	remote := !project.DisableRemote
+	var mode string
 	switch {
 	case project.EnableLocal && remote:
-		return "Локальный + Сервер"
+		mode = "Локальный + Сервер"
 	case project.EnableLocal:
-		return "Локальный MCP"
+		mode = "Локальный MCP"
 	case remote:
-		return "Сервер"
+		mode = "Сервер"
 	default:
-		return "Отключён"
+		mode = "Отключён"
 	}
+	if project.IsPlatformHelp() {
+		return "Справка 1С · " + mode
+	}
+	return mode
 }
 
 func (a *application) buildRepoRow(project syncclient.Project) repoRow {
@@ -213,12 +218,16 @@ func (a *application) projectIndexSummary(project syncclient.Project) string {
 	if a.isRemoving(project.Name) || project.Removal != nil {
 		return "—"
 	}
+	unit := "мод."
+	if project.IsPlatformHelp() {
+		unit = ".hbk"
+	}
 	var parts []string
 	if project.EnableLocal {
 		if st, ok := a.localProgress[project.LocalProjectID]; ok && st.IndexedAt != nil && !st.IndexedAt.IsZero() {
 			label := st.IndexedAt.Local().Format("15:04:05")
 			if st.Documents > 0 {
-				label = fmt.Sprintf("%s (%d мод.)", label, st.Documents)
+				label = fmt.Sprintf("%s (%d %s)", label, st.Documents, unit)
 			}
 			parts = append(parts, label)
 		}
@@ -227,7 +236,7 @@ func (a *application) projectIndexSummary(project syncclient.Project) string {
 		progress := a.progress[project.Name]
 		if progress.IndexedAt != nil && !progress.IndexedAt.IsZero() {
 			if progress.Documents > 0 {
-				parts = append(parts, fmt.Sprintf("%s (%d мод.)", progress.IndexedAt.Local().Format("15:04:05"), progress.Documents))
+				parts = append(parts, fmt.Sprintf("%s (%d %s)", progress.IndexedAt.Local().Format("15:04:05"), progress.Documents, unit))
 			} else if progress.Revision > 0 {
 				parts = append(parts, fmt.Sprintf("%s (рев. %d)", progress.IndexedAt.Local().Format("15:04:05"), progress.Revision))
 			}

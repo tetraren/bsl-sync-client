@@ -579,8 +579,12 @@ func (r *LocalRuntime) request(ctx context.Context, method, path string, body an
 
 func projectPath(id string) string { return "/local/v1/projects/" + url.PathEscape(id) }
 
-func (r *LocalRuntime) PutProject(ctx context.Context, id, name, root string) error {
-	return r.request(ctx, http.MethodPut, projectPath(id), map[string]string{"name": name, "root": root}, nil)
+func (r *LocalRuntime) PutProject(ctx context.Context, id, name, root, kind string) error {
+	payload := map[string]string{"name": name, "root": root}
+	if kind != "" {
+		payload["kind"] = kind
+	}
+	return r.request(ctx, http.MethodPut, projectPath(id), payload, nil)
 }
 
 func (r *LocalRuntime) GetProject(ctx context.Context, id string) (ProjectStatus, error) {

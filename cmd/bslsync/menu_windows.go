@@ -32,13 +32,15 @@ func (a *application) commands(add bool) []menuCommand {
 			{"Добавить папку…", "Выбрать существующую папку, задать имя и режим работы (Локальный MCP / Сервер).", ready && a.config.Import == nil, a.add},
 			{"Добавить CF/CFE…", unpackHint, ready && caps.UnpackAvailable, a.importFile},
 			{"Добавить CF/CFE как проект EDT…", edtHint, ready && caps.UnpackAvailable && a.config.Import == nil, func() { a.importContainer(true) }},
+			{"Добавить справку платформы 1С…", "Выбрать файл shcntx_ru.hbk из папки bin установленной 1С для полной справки по типам и методам платформы.", ready && a.config.Import == nil, a.addPlatformHelp},
 		}
 	}
 	i, _ := a.selected()
 	removing := i >= 0 && a.isRemoving(a.config.Projects[i].Name)
 	active := ready && i >= 0 && a.config.Projects[i].Removal == nil && !removing && a.config.Import == nil
 	isEDT := i >= 0 && isEDTProject(a.config.Projects[i].Folder)
-	canContainerOp := active && caps.UnpackAvailable && !isEDT
+	isHelp := i >= 0 && a.config.Projects[i].IsPlatformHelp()
+	canContainerOp := active && caps.UnpackAvailable && !isEDT && !isHelp
 	updateHint := "Обновить XML-репозиторий из CF/CFE по сохранённым хешам, перезаписывая только изменившиеся файлы. Для проектов 1C:EDT недоступно."
 	packHint := "Собрать конфигурацию или расширение из XML-репозитория. Сборку проекта EDT выполняет 1C:EDT."
 	if !caps.UnpackAvailable {
@@ -74,7 +76,7 @@ func (a *application) commands(add bool) []menuCommand {
 		{},
 		{"Обновить из CF/CFE…", updateHint, canContainerOp, a.updateFromContainer},
 		{"Собрать в CF/CFE…", packHint, canContainerOp, a.packSelected},
-		{"История патчей…", "Просмотреть применённые патчи или вернуть их в список изменений.", active && !isEDT, func() {
+		{"История патчей…", "Просмотреть применённые патчи или вернуть их в список изменений.", active && !isEDT && !isHelp, func() {
 			if idx, _ := a.selected(); idx >= 0 {
 				a.openPatchHistoryDialog(a.config.Projects[idx])
 			}

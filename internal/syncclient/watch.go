@@ -18,6 +18,12 @@ func (e *Engine) watchProject(ctx context.Context, project Project, notes *chang
 		e.logFailure(project.Name, "Ошибка наблюдения за папкой", err)
 	}
 	stop, err := projectindex.WatchTree(ctx, project.Folder, func(name string, modified bool) {
+		if project.IsPlatformHelp() {
+			if IsPlatformHelpFile(name) {
+				notes.mark(name)
+			}
+			return
+		}
 		for part := range strings.SplitSeq(name, "/") {
 			if skipDirectory(part) && !edtDescriptor(name) && name != ".settings" {
 				return

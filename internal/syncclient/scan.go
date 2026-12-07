@@ -79,16 +79,33 @@ func selectedFile(name string) bool {
 	return fileLimit(name) != 0 && (!strings.HasPrefix(path.Base(name), ".") || edtDescriptor(name))
 }
 
+func selectedFileForKind(name, kind string) bool {
+	if kind == ProjectKindPlatformHelp {
+		return IsPlatformHelpFile(name)
+	}
+	return selectedFile(name)
+}
+
 func scanFolder(ctx context.Context, root *os.Root) (map[string]fileState, map[string]bool, error) {
 	return scanFolderUsing(ctx, root, nil)
 }
 
 func scanFolderUsing(ctx context.Context, root *os.Root, known map[string]projectindex.File) (map[string]fileState, map[string]bool, error) {
+	return scanFolderForKind(ctx, root, known, "")
+}
+
+func scanFolderForKind(ctx context.Context, root *os.Root, known map[string]projectindex.File, kind string) (map[string]fileState, map[string]bool, error) {
 	files := make(map[string]fileState)
 	dirs := make(map[string]bool)
+	skipFn := skipSyncEntry
+	selectFn := selectedFile
+	if kind == ProjectKindPlatformHelp {
+		skipFn = func(name string) bool { return !IsPlatformHelpFile(name) }
+		selectFn = IsPlatformHelpFile
+	}
 	options := projectindex.ScanTreeOptions{
-		Skip:   skipSyncEntry,
-		Select: selectedFile,
+		Skip:   skipFn,
+		Select: selectFn,
 		Directory: func(prefix string) error {
 			dir := strings.TrimSuffix(prefix, "/")
 			if dir == "" {
