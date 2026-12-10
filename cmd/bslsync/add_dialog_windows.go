@@ -95,29 +95,6 @@ func leftCheckBox(cb d.CheckBox) d.Composite {
 	}
 }
 
-func bindExclusiveCheckBoxes(first, second *walk.CheckBox) {
-	if first == nil || second == nil {
-		return
-	}
-	var updating bool
-	first.CheckedChanged().Attach(func() {
-		if updating || !first.Checked() {
-			return
-		}
-		updating = true
-		second.SetChecked(false)
-		updating = false
-	})
-	second.CheckedChanged().Attach(func() {
-		if updating || !second.Checked() {
-			return
-		}
-		updating = true
-		first.SetChecked(false)
-		updating = false
-	})
-}
-
 func (a *application) validateNewProject(name, folder string, enableLocal, enableRemote bool) (syncclient.Project, error) {
 	name = strings.TrimSpace(name)
 	folder = strings.TrimSpace(folder)
@@ -188,9 +165,11 @@ func (a *application) addFolder(initialFolder string) {
 		initialFolder = ""
 	}
 	modes := a.currentModesChoice()
+	modeTiles := newChoiceTileGroup(modeTileOptions(modes, false), defaultModeTileID(modes, false), nil)
+	defer modeTiles.Dispose()
+
 	var dialog *walk.Dialog
 	var folderEdit, nameEdit *walk.LineEdit
-	var localCheck, remoteCheck *walk.CheckBox
 	var accept, cancel *walk.PushButton
 	binder := &autoNameBinder{}
 
@@ -222,10 +201,8 @@ func (a *application) addFolder(initialFolder string) {
 			CueBanner:   "Заполняется автоматически из имени папки (a-z, 0-9, -, _)",
 			ToolTipText: "До 63 строчных латинских букв, цифр, дефисов или подчёркиваний.",
 		},
-		d.GroupBox{Title: "Режим работы", Layout: d.VBox{Spacing: 6}, Children: []d.Widget{
-			leftCheckBox(d.CheckBox{AssignTo: &localCheck, Text: modes.localLabel, Enabled: modes.localAvail, Checked: modes.defaultLoc}),
-			leftCheckBox(d.CheckBox{AssignTo: &remoteCheck, Text: modes.remoteLabel, Enabled: modes.remoteAvail, Checked: modes.defaultRem}),
-		}},
+		d.Label{Text: "Куда подключить", Font: d.Font{Family: "Segoe UI", PointSize: 9, Bold: true}},
+		modeTiles.widgetDecl(),
 	}
 	if !modes.localAvail && !modes.remoteAvail {
 		children = append(children, d.Label{
@@ -249,7 +226,8 @@ func (a *application) addFolder(initialFolder string) {
 				if name == "" {
 					name = syncclient.SuggestProjectName(folder)
 				}
-				project, err := a.validateNewProject(name, folder, localCheck.Checked(), remoteCheck.Checked())
+				selectedMode := modeTiles.Selected()
+				project, err := a.validateNewProject(name, folder, selectedMode == "local", selectedMode == "remote")
 				if err != nil {
 					walk.MsgBox(dialog, title, err.Error(), walk.MsgBoxIconWarning)
 					return
@@ -279,8 +257,10 @@ func (a *application) addFolder(initialFolder string) {
 		a.showError(err)
 		return
 	}
-	bindExclusiveCheckBoxes(localCheck, remoteCheck)
 	binder.attach(nameEdit, initialFolder)
+	if initialFolder != "" && accept.Enabled() {
+		dialog.Starting().Attach(func() { _ = accept.SetFocus() })
+	}
 	dialog.Run()
 }
 
@@ -377,10 +357,12 @@ func (a *application) addPlatformHelpFile(selectedFile string) {
 	}
 
 	modes := a.currentModesChoice()
+	modeTiles := newChoiceTileGroup(modeTileOptions(modes, false), defaultModeTileID(modes, false), nil)
+	defer modeTiles.Dispose()
+
 	var dialog *walk.Dialog
 	var folderEdit, nameEdit *walk.LineEdit
 	var filesLabel *walk.Label
-	var localCheck, remoteCheck *walk.CheckBox
 	var accept, cancel *walk.PushButton
 
 	formatFilesSummary := func(files []string) string {
@@ -429,10 +411,8 @@ func (a *application) addPlatformHelpFile(selectedFile string) {
 			CueBanner:   "platform-help (a-z, 0-9, -, _)",
 			ToolTipText: "До 63 строчных латинских букв, цифр, дефисов или подчёркиваний.",
 		},
-		d.GroupBox{Title: "Режим работы", Layout: d.VBox{Spacing: 6}, Children: []d.Widget{
-			leftCheckBox(d.CheckBox{AssignTo: &localCheck, Text: modes.localLabel, Enabled: modes.localAvail, Checked: modes.defaultLoc}),
-			leftCheckBox(d.CheckBox{AssignTo: &remoteCheck, Text: modes.remoteLabel, Enabled: modes.remoteAvail, Checked: modes.defaultRem}),
-		}},
+		d.Label{Text: "Куда подключить", Font: d.Font{Family: "Segoe UI", PointSize: 9, Bold: true}},
+		modeTiles.widgetDecl(),
 	}
 	if !modes.localAvail && !modes.remoteAvail {
 		children = append(children, d.Label{
@@ -455,7 +435,8 @@ func (a *application) addPlatformHelpFile(selectedFile string) {
 				if name == "" {
 					name = syncclient.SuggestPlatformHelpName(dir)
 				}
-				project, valErr := a.validateNewProject(name, dir, localCheck.Checked(), remoteCheck.Checked())
+				selectedMode := modeTiles.Selected()
+				project, valErr := a.validateNewProject(name, dir, selectedMode == "local", selectedMode == "remote")
 				if valErr != nil {
 					walk.MsgBox(dialog, title, valErr.Error(), walk.MsgBoxIconWarning)
 					return
@@ -486,6 +467,8 @@ func (a *application) addPlatformHelpFile(selectedFile string) {
 		a.showError(err)
 		return
 	}
-	bindExclusiveCheckBoxes(localCheck, remoteCheck)
+	if accept.Enabled() {
+		dialog.Starting().Attach(func() { _ = accept.SetFocus() })
+	}
 	dialog.Run()
 }

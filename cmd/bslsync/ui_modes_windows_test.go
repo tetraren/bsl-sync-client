@@ -351,3 +351,71 @@ func TestAddCommandsUnifiedCFEntry(t *testing.T) {
 		t.Fatalf("unexpected add commands: %q, %q, %q", cmds[0].label, cmds[1].label, cmds[2].label)
 	}
 }
+
+func TestChoiceTileGroupSelectionAndGeometry(t *testing.T) {
+	rects := tileRects(600, 56, 3, 8)
+	if len(rects) != 3 {
+		t.Fatalf("len(rects) = %d, want 3", len(rects))
+	}
+	if rects[0].X != 0 || rects[2].X+rects[2].Width != 600 {
+		t.Fatalf("tiles do not span full width: %+v", rects)
+	}
+	if got := tileIndexAt(rects, 10, 20); got != 0 {
+		t.Fatalf("hit test first tile = %d, want 0", got)
+	}
+	if got := tileIndexAt(rects, rects[0].Width+2, 20); got != -1 {
+		t.Fatalf("hit test gap = %d, want -1", got)
+	}
+	if got := tileIndexAt(rects, rects[2].X+10, 20); got != 2 {
+		t.Fatalf("hit test last tile = %d, want 2", got)
+	}
+
+	var changedTo string
+	g := newChoiceTileGroup([]choiceTileOption{
+		{ID: "local", Title: "Локальный MCP", Enabled: false},
+		{ID: "remote", Title: "Сервер BSL Hub", Enabled: true},
+		{ID: "disk", Title: "Только на диск", Enabled: true},
+	}, "local", func(id string) { changedTo = id })
+
+	if g.Selected() != "remote" {
+		t.Fatalf("disabled initial selection should fall back to first enabled, got %q", g.Selected())
+	}
+	g.SetSelected("local")
+	if g.Selected() != "remote" || changedTo != "" {
+		t.Fatalf("disabled option must not be selectable: selected=%q changedTo=%q", g.Selected(), changedTo)
+	}
+	g.SetSelected("disk")
+	if g.Selected() != "disk" || changedTo != "disk" {
+		t.Fatalf("SetSelected(disk) failed: selected=%q changedTo=%q", g.Selected(), changedTo)
+	}
+	g.moveSelection(1)
+	if g.Selected() != "remote" {
+		t.Fatalf("moveSelection should skip disabled options and wrap to remote, got %q", g.Selected())
+	}
+}
+
+func TestChoiceTileIconsRenderNonEmpty(t *testing.T) {
+	for _, kind := range []tileIconKind{tileIconXML, tileIconEDT, tileIconLocal, tileIconServer, tileIconDisk} {
+		for _, enabled := range []bool{true, false} {
+			img := renderTileIconImage(kind, 32, enabled, enabled)
+			if img.Bounds().Dx() != 32 || img.Bounds().Dy() != 32 {
+				t.Fatalf("icon %v unexpected bounds: %v", kind, img.Bounds())
+			}
+			opaque := 0
+			for i := 3; i < len(img.Pix); i += 4 {
+				if img.Pix[i] > 0 {
+					opaque++
+				}
+			}
+			if opaque < 200 {
+				t.Fatalf("icon %v (enabled=%v) rendered too few pixels: %d", kind, enabled, opaque)
+			}
+		}
+	}
+	for _, checked := range []bool{true, false} {
+		badge := renderCheckBadgeImage(16, checked)
+		if badge.Bounds().Dx() != 16 || badge.Bounds().Dy() != 16 {
+			t.Fatalf("check badge unexpected bounds: %v", badge.Bounds())
+		}
+	}
+}

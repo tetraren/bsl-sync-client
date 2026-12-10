@@ -101,15 +101,42 @@ func (a *application) importContainerFile(src string) {
 	}
 
 	var dlg *walk.Dialog
-	var xmlRadio, edtRadio *walk.RadioButton
 	var edtSection *walk.Composite
 	var path, nameEdit, edtCLI, edtBase, edtTemp *walk.LineEdit
-	var ignoreErrorsCheck, localCheck, remoteCheck *walk.CheckBox
+	var ignoreErrorsCheck *walk.CheckBox
 	var accept, cancel *walk.PushButton
 	var chosenOp *conversion
 	asEDT := false
 	modes := a.currentModesChoice()
 	binder := &autoNameBinder{}
+
+	edtSub := "Импорт через 1cedtcli"
+	if marker != nil {
+		edtSub = "Недоступно при восстановлении"
+	}
+
+	var modeTiles *choiceTileGroup
+	updateAcceptButton := func() {
+		if accept == nil {
+			return
+		}
+		diskOnly := modeTiles != nil && modeTiles.Selected() == "disk"
+		if asEDT {
+			_ = accept.SetText("Импортировать EDT")
+			if diskOnly {
+				accept.SetToolTipText("Создать проект EDT в указанной папке без подключения к списку репозиториев.")
+			} else {
+				accept.SetToolTipText("Создать проект EDT в указанной папке и сразу подключить репозиторий.")
+			}
+		} else {
+			_ = accept.SetText("Распаковать XML")
+			if diskOnly {
+				accept.SetToolTipText("Распаковать CF/CFE в указанную папку без подключения к списку репозиториев.")
+			} else {
+				accept.SetToolTipText("Распаковать CF/CFE в указанную папку и сразу подключить репозиторий.")
+			}
+		}
+	}
 
 	setMode := func(nextEDT bool) {
 		if marker != nil {
@@ -127,22 +154,46 @@ func (a *application) importContainerFile(src string) {
 				_ = path.SetText(defaultXMLFolder)
 			}
 		}
-		if dlg == nil || edtSection == nil || accept == nil {
+		if dlg == nil || edtSection == nil {
 			return
 		}
 		dlg.SetSuspended(true)
 		edtSection.SetVisible(asEDT)
-		if asEDT {
-			_ = accept.SetText("Импортировать")
-			accept.SetToolTipText("Создать проект EDT в указанной папке и сразу подключить репозиторий.")
-		} else {
-			_ = accept.SetText("Распаковать")
-			accept.SetToolTipText("Распаковать CF/CFE в указанную папку и сразу подключить репозиторий.")
-		}
+		updateAcceptButton()
 		dlg.SetSuspended(false)
 		bounds := dlg.BoundsPixels()
 		_ = dlg.SetBoundsPixels(walk.Rectangle{X: bounds.X, Y: bounds.Y, Width: bounds.Width, Height: 1})
 	}
+
+	formatTiles := newChoiceTileGroup([]choiceTileOption{
+		{
+			ID:       "xml",
+			Title:    "Файлы XML",
+			Subtitle: "Распаковка через bslunpack",
+			Tooltip:  "Распаковать CF/CFE в каталог XML-исходников через bslunpack.",
+			Icon:     tileIconXML,
+			Enabled:  true,
+		},
+		{
+			ID:       "edt",
+			Title:    "Проект 1C:EDT",
+			Subtitle: edtSub,
+			Tooltip:  "Распаковать CF/CFE, преобразовать в проект 1C:EDT через 1cedtcli и сразу подключить.",
+			Icon:     tileIconEDT,
+			Enabled:  marker == nil,
+		},
+	}, "xml", func(id string) {
+		setMode(id == "edt")
+	})
+	defer formatTiles.Dispose()
+
+	modeTiles = newChoiceTileGroup(modeTileOptions(modes, true), defaultModeTileID(modes, true), func(id string) {
+		if nameEdit != nil {
+			nameEdit.SetEnabled(id != "disk")
+		}
+		updateAcceptButton()
+	})
+	defer modeTiles.Dispose()
 
 	owner := func() walk.Form { return dlg }
 	edtChildren := []d.Widget{
@@ -160,25 +211,25 @@ func (a *application) importContainerFile(src string) {
 		edtDirectoryField(owner, &edtTemp, a.config.EDTTempDir, edtTempHint, "%TEMP% (по умолчанию)"),
 	)
 
+	sectionFont := d.Font{Family: "Segoe UI", PointSize: 9, Bold: true}
 	children := []d.Widget{
-		d.Label{Text: "Исходный файл"},
-		d.LineEdit{Text: src, ReadOnly: true, ToolTipText: src},
-		d.GroupBox{Title: "Формат распаковки", Layout: d.HBox{Spacing: 16}, Children: []d.Widget{
-			d.RadioButton{
-				AssignTo:    &xmlRadio,
-				Text:        "Файлы конфигурации (XML)",
-				ToolTipText: "Распаковать CF/CFE в каталог XML-исходников через bslunpack.",
-				OnClicked:   func() { setMode(false) },
+		d.Composite{Layout: d.VBox{MarginsZero: true, Spacing: 2}, Children: []d.Widget{
+			d.Label{
+				Text:        "Исходный файл: " + filepath.Base(src),
+				Font:        sectionFont,
+				NoPrefix:    true,
+				ToolTipText: src,
 			},
-			d.RadioButton{
-				AssignTo:    &edtRadio,
-				Text:        "Проект 1C:EDT",
-				Enabled:     marker == nil,
-				ToolTipText: "Распаковать CF/CFE, преобразовать в проект 1C:EDT через 1cedtcli и сразу подключить.",
-				OnClicked:   func() { setMode(true) },
+			d.Label{
+				Text:         src,
+				TextColor:    walk.RGB(96, 103, 114),
+				EllipsisMode: d.EllipsisPath,
+				NoPrefix:     true,
+				ToolTipText:  src,
 			},
-			d.HSpacer{},
 		}},
+		d.Label{Text: "Формат распаковки", Font: sectionFont},
+		formatTiles.widgetDecl(),
 		d.Label{Text: "Папка нового репозитория"},
 		d.Composite{Layout: d.HBox{MarginsZero: true}, Children: []d.Widget{
 			d.LineEdit{
@@ -201,6 +252,7 @@ func (a *application) importContainerFile(src string) {
 		d.Label{Text: "Имя репозитория"},
 		d.LineEdit{
 			AssignTo:    &nameEdit,
+			Enabled:     modeTiles.Selected() != "disk",
 			CueBanner:   "Заполняется автоматически из имени папки (a-z, 0-9, -, _)",
 			ToolTipText: "До 63 строчных латинских букв, цифр, дефисов или подчёркиваний.",
 		},
@@ -210,22 +262,19 @@ func (a *application) importContainerFile(src string) {
 			Layout:   d.VBox{MarginsZero: true, Spacing: 8},
 			Children: edtChildren,
 		},
+		d.Label{Text: "Подключить после распаковки", Font: sectionFont},
+		modeTiles.widgetDecl(),
 		leftCheckBox(d.CheckBox{
 			AssignTo:    &ignoreErrorsCheck,
 			Text:        "Игнорировать ошибки",
 			ToolTipText: "Пропускать повреждённые записи в CF/CFE (например, защищённые макеты). Часть метаданных может отсутствовать.",
 		}),
-		d.GroupBox{Title: "Подключить после распаковки", Layout: d.VBox{Spacing: 6}, Children: []d.Widget{
-			leftCheckBox(d.CheckBox{AssignTo: &localCheck, Text: modes.localLabel, Enabled: modes.localAvail, Checked: modes.defaultLoc}),
-			leftCheckBox(d.CheckBox{AssignTo: &remoteCheck, Text: modes.remoteLabel, Enabled: modes.remoteAvail, Checked: modes.defaultRem}),
-			d.Label{Text: "Если оба режима сняты, файлы будут только распакованы на диск."},
-		}},
 	}
 	form := d.Dialog{
 		AssignTo:      &dlg,
 		Title:         "Добавить CF/CFE",
 		Icon:          a.window.Icon(),
-		MinSize:       d.Size{Width: 580},
+		MinSize:       d.Size{Width: 620},
 		Layout:        d.VBox{Margins: d.Margins{Left: 16, Top: 14, Right: 16, Bottom: 14}, Spacing: 10},
 		DefaultButton: &accept,
 		CancelButton:  &cancel,
@@ -234,10 +283,11 @@ func (a *application) importContainerFile(src string) {
 				d.HSpacer{},
 				d.PushButton{
 					AssignTo:    &accept,
-					Text:        "Распаковать",
+					Text:        "Распаковать XML",
 					ToolTipText: "Распаковать CF/CFE в указанную папку и сразу подключить репозиторий.",
-					MinSize:     d.Size{Width: 110},
+					MinSize:     d.Size{Width: 132},
 					OnClicked: func() {
+						selectedMode := modeTiles.Selected()
 						op := &conversion{
 							kind:         "unpack",
 							container:    src,
@@ -246,8 +296,8 @@ func (a *application) importContainerFile(src string) {
 							started:      time.Now(),
 							folder:       filepath.Clean(strings.TrimSpace(path.Text())),
 							ignoreErrors: ignoreErrorsCheck.Checked(),
-							enableLocal:  localCheck.Checked(),
-							enableRemote: remoteCheck.Checked(),
+							enableLocal:  selectedMode == "local",
+							enableRemote: selectedMode == "remote",
 						}
 						if asEDT {
 							op.kind = "edt"
@@ -285,9 +335,11 @@ func (a *application) importContainerFile(src string) {
 		a.showError(err)
 		return
 	}
-	xmlRadio.SetChecked(true)
-	bindExclusiveCheckBoxes(localCheck, remoteCheck)
+	updateAcceptButton()
 	binder.attach(nameEdit, folder)
+	dlg.Starting().Attach(func() {
+		_ = accept.SetFocus()
+	})
 	if dlg.Run() == walk.DlgCmdOK && chosenOp != nil {
 		a.startConversion(chosenOp)
 	}

@@ -567,31 +567,35 @@ func (a *application) editProjectModes() {
 	}
 	project := a.config.Projects[index]
 	modes := a.currentModesChoice()
+	tileOpts := modeTileOptions(modes, false)
+	tileOpts[0].Enabled = modes.localAvail || project.EnableLocal
+	tileOpts[1].Enabled = modes.remoteAvail || !project.DisableRemote
+	initialID := "remote"
+	if project.EnableLocal {
+		initialID = "local"
+	}
+	modeTiles := newChoiceTileGroup(tileOpts, initialID, nil)
+	defer modeTiles.Dispose()
+
 	var dialog *walk.Dialog
-	var local, remote *walk.CheckBox
 	var accept, cancel *walk.PushButton
 	prompt := d.Dialog{
-		AssignTo: &dialog, Title: "Режим репозитория", Icon: a.window.Icon(), MinSize: d.Size{Width: 480},
+		AssignTo: &dialog, Title: "Режим репозитория", Icon: a.window.Icon(), MinSize: d.Size{Width: 520},
 		Layout:        d.VBox{Margins: d.Margins{Left: 16, Top: 14, Right: 16, Bottom: 14}, Spacing: 10},
 		DefaultButton: &accept, CancelButton: &cancel,
 		Children: []d.Widget{
-			d.Label{Text: project.Name + "  ·  " + project.Folder, ToolTipText: project.Folder},
-			d.GroupBox{Title: "Режим подключения", Layout: d.VBox{Spacing: 6}, Children: []d.Widget{
-				leftCheckBox(d.CheckBox{AssignTo: &local, Text: modes.localLabel, Enabled: modes.localAvail || project.EnableLocal, Checked: project.EnableLocal}),
-				leftCheckBox(d.CheckBox{AssignTo: &remote, Text: modes.remoteLabel, Enabled: modes.remoteAvail || !project.DisableRemote, Checked: !project.DisableRemote && !project.EnableLocal}),
-			}},
+			d.Label{Text: project.Name + "  ·  " + project.Folder, EllipsisMode: d.EllipsisPath, NoPrefix: true, ToolTipText: project.Folder},
+			d.Label{Text: "Режим подключения", Font: d.Font{Family: "Segoe UI", PointSize: 9, Bold: true}},
+			modeTiles.widgetDecl(),
 			d.Composite{Layout: d.HBox{MarginsZero: true}, Children: []d.Widget{
 				d.HSpacer{},
 				d.PushButton{AssignTo: &accept, Text: "Сохранить", MinSize: d.Size{Width: 96}, OnClicked: func() {
-					if !local.Checked() && !remote.Checked() {
+					selected := modeTiles.Selected()
+					if selected != "local" && selected != "remote" {
 						walk.MsgBox(dialog, title, "Выберите режим работы (либо уберите репозиторий из списка).", walk.MsgBoxIconWarning)
 						return
 					}
-					if local.Checked() && remote.Checked() {
-						walk.MsgBox(dialog, title, "Выберите один режим работы: либо Локальный MCP, либо На сервере.", walk.MsgBoxIconWarning)
-						return
-					}
-					p := withProjectModes(project, local.Checked(), remote.Checked())
+					p := withProjectModes(project, selected == "local", selected == "remote")
 					next := a.config
 					next.Projects = slices.Clone(next.Projects)
 					next.Projects[index] = p
@@ -614,7 +618,7 @@ func (a *application) editProjectModes() {
 		a.showError(err)
 		return
 	}
-	bindExclusiveCheckBoxes(local, remote)
+	dialog.Starting().Attach(func() { _ = accept.SetFocus() })
 	if dialog.Run() == walk.DlgCmdOK {
 		current := a.config.Projects[index]
 		if project.EnableLocal != current.EnableLocal {
