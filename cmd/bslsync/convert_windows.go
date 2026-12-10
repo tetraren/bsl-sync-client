@@ -48,17 +48,14 @@ type conversion struct {
 }
 
 func (a *application) importFile() {
-	a.importContainer(false)
-}
-
-func (a *application) importContainer(asEDT bool) {
-	if !a.available() || len(a.config.Projects) >= 32 {
+	if !a.available() {
+		return
+	}
+	if len(a.config.Projects) >= 32 {
+		a.showError(errors.New("можно добавить до 32 репозиториев"))
 		return
 	}
 	picker := walk.FileDialog{Title: "Добавить CF/CFE", Filter: "Конфигурации и расширения 1С (*.cf, *.cfe)|*.cf;*.cfe"}
-	if asEDT {
-		picker.Title = "Добавить CF/CFE как проект EDT"
-	}
 	if marker := a.config.Import; marker != nil {
 		picker.FilePath = marker.Source
 	}
@@ -70,13 +67,30 @@ func (a *application) importContainer(asEDT bool) {
 	if !ok {
 		return
 	}
-	src := picker.FilePath
+	a.importContainerFile(picker.FilePath)
+}
+
+func (a *application) importContainerFile(src string) {
+	if !a.available() {
+		return
+	}
+	if len(a.config.Projects) >= 32 {
+		a.showError(errors.New("можно добавить до 32 репозиториев"))
+		return
+	}
+	if !a.detectLocalCapabilities().UnpackAvailable {
+		a.showError(errors.New("Недоступно: рядом с программой не найден bslunpack.exe."))
+		return
+	}
+	src = filepath.Clean(strings.TrimSpace(src))
 	ext := filepath.Ext(src)
 	if !strings.EqualFold(ext, ".cf") && !strings.EqualFold(ext, ".cfe") {
 		a.showError(errors.New("Выберите файл CF или CFE."))
 		return
 	}
-	folder := strings.TrimSuffix(src, ext)
+	defaultXMLFolder := strings.TrimSuffix(src, ext)
+	defaultEDTFolder := defaultXMLFolder + "-edt"
+	folder := defaultXMLFolder
 	marker := a.config.Import
 	if marker != nil {
 		if !strings.EqualFold(marker.Source, src) {
@@ -85,24 +99,86 @@ func (a *application) importContainer(asEDT bool) {
 		}
 		folder = marker.Folder
 	}
+
 	var dlg *walk.Dialog
+	var xmlRadio, edtRadio *walk.RadioButton
+	var edtSection *walk.Composite
 	var path, nameEdit, edtCLI, edtBase, edtTemp *walk.LineEdit
 	var ignoreErrorsCheck, localCheck, remoteCheck *walk.CheckBox
 	var accept, cancel *walk.PushButton
+	var chosenOp *conversion
+	asEDT := false
 	modes := a.currentModesChoice()
 	binder := &autoNameBinder{}
-	op := &conversion{kind: "unpack", container: src, stage: "Подготовка к распаковке…", cache: !a.config.DisableUnpackCache}
-	caption, action := "Распаковать CF/CFE", "Распаковать"
-	hint := "Распаковать CF/CFE в указанную папку и сразу подключить репозиторий."
-	if asEDT {
-		op.kind = "edt"
-		caption, action = picker.Title, "Импортировать"
-		hint = "Создать проект EDT в указанной папке и сразу подключить репозиторий."
-		folder += "-edt"
+
+	setMode := func(nextEDT bool) {
+		if marker != nil {
+			nextEDT = false
+		}
+		if asEDT == nextEDT {
+			return
+		}
+		asEDT = nextEDT
+		if marker == nil && path != nil {
+			cur := filepath.Clean(strings.TrimSpace(path.Text()))
+			if asEDT && strings.EqualFold(cur, defaultXMLFolder) {
+				_ = path.SetText(defaultEDTFolder)
+			} else if !asEDT && strings.EqualFold(cur, defaultEDTFolder) {
+				_ = path.SetText(defaultXMLFolder)
+			}
+		}
+		if dlg == nil || edtSection == nil || accept == nil {
+			return
+		}
+		dlg.SetSuspended(true)
+		edtSection.SetVisible(asEDT)
+		if asEDT {
+			_ = accept.SetText("Импортировать")
+			accept.SetToolTipText("Создать проект EDT в указанной папке и сразу подключить репозиторий.")
+		} else {
+			_ = accept.SetText("Распаковать")
+			accept.SetToolTipText("Распаковать CF/CFE в указанную папку и сразу подключить репозиторий.")
+		}
+		dlg.SetSuspended(false)
+		bounds := dlg.BoundsPixels()
+		_ = dlg.SetBoundsPixels(walk.Rectangle{X: bounds.X, Y: bounds.Y, Width: bounds.Width, Height: 1})
 	}
+
+	owner := func() walk.Form { return dlg }
+	edtChildren := []d.Widget{
+		d.Label{Text: "Путь к 1cedtcli.exe"},
+		edtCLIField(owner, &edtCLI, findEDTCLI(a.config.EDTCLI)),
+	}
+	if strings.EqualFold(ext, ".cfe") {
+		edtChildren = append(edtChildren,
+			d.Label{Text: "Папка базового проекта EDT"},
+			edtDirectoryField(owner, &edtBase, "", "Папка существующего EDT-проекта конфигурации, для которой создано расширение.", ""),
+		)
+	}
+	edtChildren = append(edtChildren,
+		d.Label{Text: "Расположение временных файлов", ToolTipText: edtTempHint},
+		edtDirectoryField(owner, &edtTemp, a.config.EDTTempDir, edtTempHint, "%TEMP% (по умолчанию)"),
+	)
+
 	children := []d.Widget{
 		d.Label{Text: "Исходный файл"},
 		d.LineEdit{Text: src, ReadOnly: true, ToolTipText: src},
+		d.GroupBox{Title: "Формат распаковки", Layout: d.HBox{Spacing: 16}, Children: []d.Widget{
+			d.RadioButton{
+				AssignTo:    &xmlRadio,
+				Text:        "Файлы конфигурации (XML)",
+				ToolTipText: "Распаковать CF/CFE в каталог XML-исходников через bslunpack.",
+				OnClicked:   func() { setMode(false) },
+			},
+			d.RadioButton{
+				AssignTo:    &edtRadio,
+				Text:        "Проект 1C:EDT",
+				Enabled:     marker == nil,
+				ToolTipText: "Распаковать CF/CFE, преобразовать в проект 1C:EDT через 1cedtcli и сразу подключить.",
+				OnClicked:   func() { setMode(true) },
+			},
+			d.HSpacer{},
+		}},
 		d.Label{Text: "Папка нового репозитория"},
 		d.Composite{Layout: d.HBox{MarginsZero: true}, Children: []d.Widget{
 			d.LineEdit{
@@ -128,18 +204,12 @@ func (a *application) importContainer(asEDT bool) {
 			CueBanner:   "Заполняется автоматически из имени папки (a-z, 0-9, -, _)",
 			ToolTipText: "До 63 строчных латинских букв, цифр, дефисов или подчёркиваний.",
 		},
-	}
-	if asEDT {
-		owner := func() walk.Form { return dlg }
-		children = append(children, d.Label{Text: "Путь к 1cedtcli.exe"}, edtCLIField(owner, &edtCLI, findEDTCLI(a.config.EDTCLI)))
-		if strings.EqualFold(ext, ".cfe") {
-			children = append(children, d.Label{Text: "Папка базового проекта EDT"},
-				edtDirectoryField(owner, &edtBase, "", "Папка существующего EDT-проекта конфигурации, для которой создано расширение.", ""))
-		}
-		children = append(children, d.Label{Text: "Расположение временных файлов", ToolTipText: edtTempHint},
-			edtDirectoryField(owner, &edtTemp, a.config.EDTTempDir, edtTempHint, "%TEMP% (по умолчанию)"))
-	}
-	children = append(children,
+		d.Composite{
+			AssignTo: &edtSection,
+			Visible:  false,
+			Layout:   d.VBox{MarginsZero: true, Spacing: 8},
+			Children: edtChildren,
+		},
 		leftCheckBox(d.CheckBox{
 			AssignTo:    &ignoreErrorsCheck,
 			Text:        "Игнорировать ошибки",
@@ -150,10 +220,10 @@ func (a *application) importContainer(asEDT bool) {
 			leftCheckBox(d.CheckBox{AssignTo: &remoteCheck, Text: modes.remoteLabel, Enabled: modes.remoteAvail, Checked: modes.defaultRem}),
 			d.Label{Text: "Если оба режима сняты, файлы будут только распакованы на диск."},
 		}},
-	)
+	}
 	form := d.Dialog{
 		AssignTo:      &dlg,
-		Title:         caption,
+		Title:         "Добавить CF/CFE",
 		Icon:          a.window.Icon(),
 		MinSize:       d.Size{Width: 580},
 		Layout:        d.VBox{Margins: d.Margins{Left: 16, Top: 14, Right: 16, Bottom: 14}, Spacing: 10},
@@ -162,37 +232,51 @@ func (a *application) importContainer(asEDT bool) {
 		Children: append(children,
 			d.Composite{Layout: d.HBox{MarginsZero: true}, Children: []d.Widget{
 				d.HSpacer{},
-				d.PushButton{AssignTo: &accept, Text: action, ToolTipText: hint, MinSize: d.Size{Width: 110}, OnClicked: func() {
-					op.started = time.Now()
-					op.folder = filepath.Clean(strings.TrimSpace(path.Text()))
-					op.ignoreErrors = ignoreErrorsCheck.Checked()
-					op.enableLocal = localCheck.Checked()
-					op.enableRemote = remoteCheck.Checked()
-					if op.enableLocal || op.enableRemote {
-						chosenName := strings.TrimSpace(nameEdit.Text())
-						if chosenName == "" {
-							chosenName = syncclient.SuggestProjectName(op.folder)
+				d.PushButton{
+					AssignTo:    &accept,
+					Text:        "Распаковать",
+					ToolTipText: "Распаковать CF/CFE в указанную папку и сразу подключить репозиторий.",
+					MinSize:     d.Size{Width: 110},
+					OnClicked: func() {
+						op := &conversion{
+							kind:         "unpack",
+							container:    src,
+							stage:        "Подготовка к распаковке…",
+							cache:        !a.config.DisableUnpackCache,
+							started:      time.Now(),
+							folder:       filepath.Clean(strings.TrimSpace(path.Text())),
+							ignoreErrors: ignoreErrorsCheck.Checked(),
+							enableLocal:  localCheck.Checked(),
+							enableRemote: remoteCheck.Checked(),
 						}
-						if _, err := a.validateNewProject(chosenName, op.folder, op.enableLocal, op.enableRemote); err != nil {
-							walk.MsgBox(dlg, title, err.Error(), walk.MsgBoxIconWarning)
+						if asEDT {
+							op.kind = "edt"
+						}
+						if op.enableLocal || op.enableRemote {
+							chosenName := strings.TrimSpace(nameEdit.Text())
+							if chosenName == "" {
+								chosenName = syncclient.SuggestProjectName(op.folder)
+							}
+							if _, err := a.validateNewProject(chosenName, op.folder, op.enableLocal, op.enableRemote); err != nil {
+								walk.MsgBox(dlg, title, err.Error(), walk.MsgBoxIconWarning)
+								return
+							}
+							op.project = chosenName
+						}
+						var err error
+						if asEDT {
+							err = a.prepareEDTImport(op, edtCLI, edtBase, edtTemp.Text())
+						} else {
+							err = a.prepareImport(op)
+						}
+						if err != nil {
+							walk.MsgBox(dlg, title, err.Error(), walk.MsgBoxIconError)
 							return
 						}
-						op.project = chosenName
-					} else {
-						op.project = ""
-					}
-					var err error
-					if asEDT {
-						err = a.prepareEDTImport(op, edtCLI, edtBase, edtTemp.Text())
-					} else {
-						err = a.prepareImport(op)
-					}
-					if err != nil {
-						walk.MsgBox(dlg, title, err.Error(), walk.MsgBoxIconError)
-						return
-					}
-					dlg.Accept()
-				}},
+						chosenOp = op
+						dlg.Accept()
+					},
+				},
 				d.PushButton{AssignTo: &cancel, Text: "Отмена", ToolTipText: "Закрыть окно без запуска импорта.", MinSize: d.Size{Width: 96}, OnClicked: func() { dlg.Cancel() }},
 			}},
 		),
@@ -201,10 +285,11 @@ func (a *application) importContainer(asEDT bool) {
 		a.showError(err)
 		return
 	}
+	xmlRadio.SetChecked(true)
 	bindExclusiveCheckBoxes(localCheck, remoteCheck)
 	binder.attach(nameEdit, folder)
-	if dlg.Run() == walk.DlgCmdOK {
-		a.startConversion(op)
+	if dlg.Run() == walk.DlgCmdOK && chosenOp != nil {
+		a.startConversion(chosenOp)
 	}
 }
 

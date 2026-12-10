@@ -40,6 +40,7 @@ type Progress struct {
 	Confirmation        string
 	LoginRequired       bool
 	FolderMissing       bool
+	FolderReplaced      bool
 	indexError          string
 }
 
@@ -182,6 +183,7 @@ func (e *Engine) RunProject(ctx context.Context, project Project, checks <-chan 
 			next.Message = "ошибка: " + err.Error()
 			next.LoginRequired = errors.Is(err, ErrLoginRequired)
 			next.FolderMissing = errors.Is(err, ErrFolderNotFound)
+			next.FolderReplaced = errors.Is(err, ErrFolderReplaced) || errors.Is(err, errFolderBound)
 			if next.FolderMissing {
 				next.DeleteCount, next.Confirmation = 0, ""
 			}
@@ -377,10 +379,10 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 	}
 	defer root.Close()
 	if (cache.rootID != "" && cache.rootID != rootID) || (project.FolderID != "" && project.FolderID != rootID) {
-		return progress, false, false, errors.New("выбранная папка была заменена, синхронизация приостановлена")
+		return progress, false, false, ErrFolderReplaced
 	}
 	if state.rootID != "" && state.rootID != rootID && project.FolderID == "" {
-		return progress, false, false, errors.New("имя репозитория привязано к прежней папке. Для переноса выберите «Переместить...». Если серверная копия уже удалена, выберите «Убрать...» и добавьте папку заново")
+		return progress, false, false, errFolderBound
 	}
 	index, events, overflow, err := cache.notes.take(ctx, e.db, id)
 	if err != nil {
@@ -919,7 +921,7 @@ func (e *Engine) checkRoot(folder, rootID string) error {
 	}
 	root.Close()
 	if identity != rootID {
-		return errors.New("выбранная папка была заменена, синхронизация приостановлена")
+		return ErrFolderReplaced
 	}
 	return nil
 }

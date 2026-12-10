@@ -31,17 +31,35 @@ const (
 )
 
 func (a *application) reindexSelected() {
-	index, job := a.selected()
-	if index < 0 || !a.available() || a.config.Projects[index].Removal != nil || a.isRemoving(a.config.Projects[index].Name) {
+	index, _ := a.selected()
+	if index < 0 {
+		return
+	}
+	a.reindexProject(index)
+}
+
+func (a *application) reindexProject(index int) {
+	if index < 0 || index >= len(a.config.Projects) || !a.available() {
 		return
 	}
 	project := a.config.Projects[index]
+	if project.Removal != nil || a.isRemoving(project.Name) {
+		return
+	}
+	a.resetReplacedFolders(index)
+	project = a.config.Projects[index]
+	var job *task
+	if !a.config.Paused {
+		job = a.tasks[project.Name]
+	}
 	if project.EnableLocal && project.DisableRemote {
 		if err := a.db.RequestFullCheck(a.ctx, a.config, project); err != nil {
 			a.showError(err)
 			return
 		}
-		a.local.check(project.LocalProjectID)
+		if a.local != nil {
+			a.local.check(project.LocalProjectID)
+		}
 		a.recordEvent(time.Now(), "Полная проверка изменений ["+project.Name+"]")
 		return
 	}
@@ -85,6 +103,14 @@ func canonicalFolderKey(folder string) string {
 		return filepath.Clean(resolved)
 	}
 	return clean
+}
+
+func (a *application) findProjectByFolder(folder string) (int, bool) {
+	target := canonicalFolderKey(folder)
+	idx := slices.IndexFunc(a.config.Projects, func(project syncclient.Project) bool {
+		return strings.EqualFold(canonicalFolderKey(project.Folder), target)
+	})
+	return idx, idx >= 0
 }
 
 func (a *application) folderUsed(folder, except string) bool {
@@ -134,12 +160,121 @@ func (a *application) relocate() {
 	}
 	progress := a.progress[project.Name]
 	progress.FolderMissing = false
+	progress.FolderReplaced = false
 	a.progress[project.Name] = progress
 	a.refreshPartialErrors(project.Name, next.Folder)
 	a.recordEvent(time.Now(), fmt.Sprintf("Новая папка репозитория [%s] → %s", project.Name, next.Folder))
 	a.restartWorkers()
 	a.refreshLocalProjects()
 	a.refreshPatchState(next.Name)
+}
+
+func (a *application) projectFolderReplaced(name string) bool {
+	if a.tasks != nil {
+		if job := a.tasks[name]; job != nil && job.progress.FolderReplaced {
+			return true
+		}
+	}
+	return a.progress != nil && a.progress[name].FolderReplaced
+}
+
+// reconcileReplacedFoldersOnStartup resets stale folder identity bindings when a previously
+// removed repository directory has been restored at the same path before client startup.
+func (a *application) reconcileReplacedFoldersOnStartup() {
+	if len(a.config.Projects) == 0 {
+		return
+	}
+	next := a.config
+	next.Projects = slices.Clone(a.config.Projects)
+	var recovered []string
+	for i, project := range next.Projects {
+		updated, changed, err := syncclient.ReconcileReplacedFolder(a.ctx, a.db, a.config, project, folderIdentity)
+		if err != nil {
+			if a.errors != nil {
+				a.errors.Error("Не удалось проверить идентификатор папки репозитория при запуске", "project", project.Name, "error", err)
+			}
+			continue
+		}
+		if changed {
+			next.Projects[i] = updated
+			recovered = append(recovered, updated.Name)
+		}
+	}
+	if len(recovered) == 0 {
+		return
+	}
+	if err := saveConfig(a.dir, next); err != nil {
+		if a.errors != nil {
+			a.errors.Error("Не удалось сохранить обновлённые идентификаторы папок при запуске", "error", err)
+		}
+		return
+	}
+	a.config = next
+	now := time.Now()
+	for _, name := range recovered {
+		a.recordEvent(now, fmt.Sprintf("Папка репозитория [%s] обнаружена заново — статус замены сброшен", name))
+	}
+}
+
+// resetReplacedFolders checks projects currently in the "folder replaced" state and, if their
+// directory exists again at the configured path, rebinds them to the current folder identity.
+func (a *application) resetReplacedFolders(indices ...int) bool {
+	if len(indices) == 0 {
+		return false
+	}
+	next := a.config
+	next.Projects = slices.Clone(a.config.Projects)
+	var recovered []syncclient.Project
+	var hasLocal bool
+	for _, idx := range indices {
+		if idx < 0 || idx >= len(next.Projects) {
+			continue
+		}
+		project := next.Projects[idx]
+		if project.Removal != nil || a.isRemoving(project.Name) || !a.projectFolderReplaced(project.Name) {
+			continue
+		}
+		updated, err := syncclient.RelocateProject(project, project.Folder, folderIdentity)
+		if err != nil {
+			if !errors.Is(err, syncclient.ErrFolderNotFound) && a.errors != nil {
+				a.errors.Error("Не удалось сбросить статус замены папки", "project", project.Name, "error", err)
+			}
+			continue
+		}
+		next.Projects[idx] = updated
+		recovered = append(recovered, updated)
+		if updated.EnableLocal {
+			hasLocal = true
+		}
+	}
+	if len(recovered) == 0 {
+		return false
+	}
+	if err := saveConfig(a.dir, next); err != nil {
+		a.showError(err)
+		return false
+	}
+	a.config = next
+	now := time.Now()
+	for _, p := range recovered {
+		if a.progress != nil {
+			progress := a.progress[p.Name]
+			progress.FolderMissing = false
+			progress.FolderReplaced = false
+			progress.Message = "ожидание проверки"
+			a.progress[p.Name] = progress
+		}
+		a.refreshPartialErrors(p.Name, p.Folder)
+		a.recordEvent(now, fmt.Sprintf("Папка репозитория [%s] восстановлена — выполняется проверка", p.Name))
+	}
+	a.restartWorkers()
+	if hasLocal && a.local != nil {
+		a.refreshLocalProjects()
+	}
+	for _, p := range recovered {
+		a.refreshPatchState(p.Name)
+	}
+	return true
 }
 
 // Active workers check their roots on startup. Check here if syncing is inactive.

@@ -55,6 +55,7 @@ type application struct {
 	signed      bool
 	stopVersion context.CancelFunc
 	busy        bool
+	dropHandling bool
 	cancelAuth  context.CancelFunc
 	operations  sync.WaitGroup
 
@@ -181,6 +182,7 @@ func run(startInTray bool) (runErr error) {
 	defer a.tray.Dispose()
 	a.startLocalMCP()
 	a.restoreSession()
+	a.reconcileReplacedFoldersOnStartup()
 	a.loadProgress()
 	a.loadPartialErrors()
 	a.updateLocalHeader()
@@ -266,9 +268,10 @@ func (a *application) createWindow(icon *walk.Icon) error {
 		Title:    title,
 		Icon:     icon,
 		Visible:  false,
-		MinSize:  d.Size{Width: 780, Height: 480},
-		Size:     d.Size{Width: 900, Height: 600},
-		Layout:   d.VBox{Margins: d.Margins{Left: 14, Top: 12, Right: 14, Bottom: 10}, Spacing: 10},
+		MinSize:     d.Size{Width: 780, Height: 480},
+		Size:        d.Size{Width: 900, Height: 600},
+		Layout:      d.VBox{Margins: d.Margins{Left: 14, Top: 12, Right: 14, Bottom: 10}, Spacing: 10},
+		OnDropFiles: a.onDropFiles,
 		StatusBarItems: []d.StatusBarItem{
 			{AssignTo: &a.statusBarItem, Text: "Готово", Width: 760},
 		},
@@ -482,6 +485,11 @@ func (a *application) createTray(icon *walk.Icon) error {
 	}{
 		{"Открыть окно", a.show},
 		{"Проверить все репозитории", func() {
+			indices := make([]int, len(a.config.Projects))
+			for i := range a.config.Projects {
+				indices[i] = i
+			}
+			a.resetReplacedFolders(indices...)
 			for _, job := range a.tasks {
 				sendCheck(job, syncclient.Check{})
 			}
@@ -999,13 +1007,15 @@ func (a *application) showSelection() {
 	}
 	a.check.SetEnabled(canCheck)
 	a.check.SetToolTipText("Проверить выбранный репозиторий вне очереди и обновить индекс.")
-	if job != nil && job.progress.DeleteCount > 0 {
+	if job != nil && job.progress.FolderReplaced {
+		a.check.SetToolTipText("Папка была заменена. Проверить наличие папки, сбросить статус и возобновить синхронизацию.")
+	} else if job != nil && job.progress.DeleteCount > 0 {
 		a.check.SetToolTipText(fmt.Sprintf("В папке отсутствуют файлы (%d). Проверить изменения и решить, удалять ли их с BSL Hub.", job.progress.DeleteCount))
 	}
 	if index < 0 {
 		msg := "Выберите репозиторий в списке"
 		if len(a.config.Projects) == 0 {
-			msg = "Нажмите «Добавить ▾», чтобы подключить папку проекта или распаковать CF/CFE"
+			msg = "Нажмите «Добавить ▾» или перетащите папку, CF/CFE либо справку 1С в окно"
 		}
 		_ = a.repoLocation.SetText(msg)
 		a.repoLocation.SetToolTipText("")
@@ -1027,6 +1037,12 @@ func (a *application) requestCheck() {
 		return
 	}
 	project := a.config.Projects[index]
+	if a.resetReplacedFolders(index) {
+		if project.EnableLocal && a.local != nil {
+			a.local.check(project.LocalProjectID)
+		}
+		return
+	}
 	a.refreshPatchState(project.Name)
 	if project.EnableLocal && job == nil {
 		a.local.check(project.LocalProjectID)

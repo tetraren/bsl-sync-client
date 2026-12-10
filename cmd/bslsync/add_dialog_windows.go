@@ -167,12 +167,25 @@ func (a *application) registerProject(project syncclient.Project) error {
 }
 
 func (a *application) add() {
+	a.addFolder("")
+}
+
+func (a *application) addFolder(initialFolder string) {
 	if !a.available() {
+		return
+	}
+	if a.config.Import != nil {
+		a.showError(errors.New("Завершите или отмените прерванную распаковку CF/CFE перед добавлением нового репозитория."))
 		return
 	}
 	if len(a.config.Projects) >= 32 {
 		a.showError(errors.New("можно добавить до 32 репозиториев"))
 		return
+	}
+	if strings.TrimSpace(initialFolder) != "" {
+		initialFolder = filepath.Clean(strings.TrimSpace(initialFolder))
+	} else {
+		initialFolder = ""
 	}
 	modes := a.currentModesChoice()
 	var dialog *walk.Dialog
@@ -186,6 +199,7 @@ func (a *application) add() {
 		d.Composite{Layout: d.HBox{MarginsZero: true}, Children: []d.Widget{
 			d.LineEdit{
 				AssignTo:  &folderEdit,
+				Text:      initialFolder,
 				CueBanner: "Выберите или вставьте путь к папке проекта (XML или EDT)",
 				OnTextChanged: func() {
 					binder.applyFolder(folderEdit.Text())
@@ -266,7 +280,7 @@ func (a *application) add() {
 		return
 	}
 	bindExclusiveCheckBoxes(localCheck, remoteCheck)
-	binder.attach(nameEdit, "")
+	binder.attach(nameEdit, initialFolder)
 	dialog.Run()
 }
 
@@ -320,6 +334,10 @@ func (a *application) addPlatformHelp() {
 	if !a.available() {
 		return
 	}
+	if a.config.Import != nil {
+		a.showError(errors.New("Завершите или отмените прерванную распаковку CF/CFE перед добавлением нового репозитория."))
+		return
+	}
 	if len(a.config.Projects) >= 32 {
 		a.showError(errors.New("можно добавить до 32 репозиториев"))
 		return
@@ -330,6 +348,25 @@ func (a *application) addPlatformHelp() {
 		return
 	}
 	if !ok || strings.TrimSpace(selectedFile) == "" {
+		return
+	}
+	a.addPlatformHelpFile(selectedFile)
+}
+
+func (a *application) addPlatformHelpFile(selectedFile string) {
+	if !a.available() {
+		return
+	}
+	if a.config.Import != nil {
+		a.showError(errors.New("Завершите или отмените прерванную распаковку CF/CFE перед добавлением нового репозитория."))
+		return
+	}
+	if len(a.config.Projects) >= 32 {
+		a.showError(errors.New("можно добавить до 32 репозиториев"))
+		return
+	}
+	selectedFile = filepath.Clean(strings.TrimSpace(selectedFile))
+	if selectedFile == "" {
 		return
 	}
 	dir := filepath.Clean(filepath.Dir(selectedFile))

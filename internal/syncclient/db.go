@@ -205,6 +205,18 @@ func (d *Database) ForgetProject(ctx context.Context, c Config, p Project) error
 	return d.forget(ctx, bindingID(c, p))
 }
 
+func (d *Database) BoundRootID(ctx context.Context, c Config, p Project) (string, error) {
+	if d == nil || d.db == nil {
+		return "", nil
+	}
+	var rootID string
+	err := d.db.QueryRowContext(ctx, `SELECT root_id FROM binding WHERE id = ?`, bindingID(c, p)).Scan(&rootID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return rootID, err
+}
+
 func (d *Database) forget(ctx context.Context, id string) error {
 	tx, err := d.db.BeginTx(ctx, nil)
 	if err != nil {

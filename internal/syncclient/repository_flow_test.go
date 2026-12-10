@@ -199,3 +199,95 @@ func TestRemovingProjectDoesNotRequireItsLocalFolder(t *testing.T) {
 		t.Fatalf("expected removal on the Hub and local binding cleanup: %v", err)
 	}
 }
+
+func TestReconcileReplacedFolderResetsStaleIdentityAndPreservesRevision(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	folder := filepath.Join(dir, "repo")
+	contents := []byte("Процедура Тест()\nКонецПроцедуры\n")
+	if err := os.Mkdir(folder, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folder, "Module.bsl"), contents, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		t.Errorf("unexpected Hub request: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	config := Config{Hub: server.URL + "/sync"}
+	db, err := OpenDatabase(filepath.Join(dir, "sync.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Case 1: Project has stale FolderID saved in config (e.g., folder deleted and recreated).
+	project := Project{Name: "restored-pinned", Folder: folder, FolderID: "old-id"}
+	id := bindingID(config, project)
+	if err := db.bind(ctx, id, fixtureOwner, "old-id"); err != nil {
+		t.Fatal(err)
+	}
+	changes := []batchChange{{fileChange: fileChange{Path: "Module.bsl", Action: "add",
+		Size: int64(len(contents)), SHA256: fmt.Sprintf("%x", sha256.Sum256(contents))}}}
+	if err := db.prepare(ctx, id, "plan-1", 0, changes); err != nil {
+		t.Fatal(err)
+	}
+	indexedAt := time.Now().UTC().Truncate(time.Second)
+	remote := status{Project: project.Name, Owner: fixtureOwner, Revision: 1, LastPlanID: "plan-1",
+		SyncState: "ready", IndexState: "ready", IndexedRevision: 1, IndexedAt: &indexedAt}
+	state, err := db.read(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.acknowledge(ctx, id, &state, remote); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.rememberStatus(ctx, id, remote); err != nil {
+		t.Fatal(err)
+	}
+
+	identify := func(*os.Root) (string, error) { return "recreated-id", nil }
+	engine := NewEngine(config, db, nil, identify, nil)
+	engine.hub = api{config.Hub, server.Client(), fixtureToken{}}
+
+	if _, _, _, err := engine.cycle(ctx, project, &scanState{}, nil, nil, true, "", t.Logf, nil); !errors.Is(err, ErrFolderReplaced) {
+		t.Fatalf("expected ErrFolderReplaced before reconciliation, got: %v", err)
+	}
+
+	reconciled, changed, err := ReconcileReplacedFolder(ctx, db, config, project, identify)
+	if err != nil || !changed || reconciled.FolderID != "recreated-id" {
+		t.Fatalf("ReconcileReplacedFolder = (%+v, %v, %v), want FolderID=recreated-id, changed=true", reconciled, changed, err)
+	}
+	progress, _, _, err := engine.cycle(ctx, reconciled, &scanState{}, nil, nil, true, "", t.Logf, nil)
+	if err != nil || progress.Revision != 1 || requests.Load() != 0 {
+		t.Fatalf("cycle after reconciliation failed: progress=%+v err=%v requests=%d", progress, err, requests.Load())
+	}
+	state, err = db.read(ctx, id)
+	if err != nil || state.rootID != "recreated-id" {
+		t.Fatalf("binding root_id not updated after reconciliation: %+v, %v", state, err)
+	}
+
+	// Case 2: Project has empty FolderID in config, but stale binding.root_id in sync.db.
+	unpinned := Project{Name: "restored-unpinned", Folder: folder}
+	unpinnedID := bindingID(config, unpinned)
+	if err := db.bind(ctx, unpinnedID, fixtureOwner, "legacy-id"); err != nil {
+		t.Fatal(err)
+	}
+	reconciled2, changed2, err := ReconcileReplacedFolder(ctx, db, config, unpinned, identify)
+	if err != nil || !changed2 || reconciled2.FolderID != "recreated-id" {
+		t.Fatalf("unpinned ReconcileReplacedFolder = (%+v, %v, %v), want FolderID=recreated-id, changed=true", reconciled2, changed2, err)
+	}
+
+	// Case 3: Missing folder must not be reconciled.
+	missing := Project{Name: "still-missing", Folder: filepath.Join(dir, "absent"), FolderID: "old-id"}
+	gotMissing, changedMissing, err := ReconcileReplacedFolder(ctx, db, config, missing, identify)
+	if err != nil || changedMissing || gotMissing.FolderID != "old-id" {
+		t.Fatalf("missing folder ReconcileReplacedFolder = (%+v, %v, %v), want unchanged", gotMissing, changedMissing, err)
+	}
+}

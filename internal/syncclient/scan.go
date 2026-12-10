@@ -19,6 +19,8 @@ import (
 
 var (
 	ErrFolderNotFound = errors.New("Каталог репозитория не найден")
+	ErrFolderReplaced = errors.New("выбранная папка была заменена, синхронизация приостановлена")
+	errFolderBound    = errors.New("имя репозитория привязано к прежней папке. Для переноса выберите «Переместить...». Если серверная копия уже удалена, выберите «Убрать...» и добавьте папку заново")
 	errUnstable       = projectindex.ErrFileChanged
 )
 
@@ -51,6 +53,39 @@ func RelocateProject(project Project, folder string, identify func(*os.Root) (st
 	root.Close()
 	project.FolderID = id
 	return project, nil
+}
+
+// ReconcileReplacedFolder checks whether an existing repository directory at project.Folder
+// has a different OS folder identity than project.FolderID or the saved Hub binding.
+// When the directory is present with a new identity, it updates project.FolderID so sync can resume.
+func ReconcileReplacedFolder(ctx context.Context, db *Database, config Config, project Project, identify func(*os.Root) (string, error)) (Project, bool, error) {
+	if project.Removal != nil {
+		return project, false, nil
+	}
+	root, currentID, err := openFolder(project.Folder, identify)
+	if err != nil {
+		if errors.Is(err, ErrFolderNotFound) {
+			return project, false, nil
+		}
+		return project, false, err
+	}
+	root.Close()
+	if currentID == "" {
+		return project, false, nil
+	}
+	mismatch := project.FolderID != "" && project.FolderID != currentID
+	if !mismatch && project.FolderID == "" && db != nil {
+		boundID, err := db.BoundRootID(ctx, config, project)
+		if err != nil {
+			return project, false, err
+		}
+		mismatch = boundID != "" && boundID != currentID
+	}
+	if !mismatch {
+		return project, false, nil
+	}
+	project.FolderID = currentID
+	return project, true, nil
 }
 
 func openFolder(folder string, identify folderIDFunc) (*os.Root, string, error) {

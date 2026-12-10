@@ -22,16 +22,13 @@ func (a *application) commands(add bool) []menuCommand {
 	ready := a.available()
 	caps := a.detectLocalCapabilities()
 	if add {
-		unpackHint := "Распаковать конфигурацию или расширение в локальную папку и сразу подключить."
-		edtHint := "Распаковать CF/CFE, преобразовать в проект 1C:EDT через 1cedtcli и сразу подключить."
+		unpackHint := "Распаковать конфигурацию или расширение в XML или преобразовать в проект 1C:EDT и сразу подключить."
 		if !caps.UnpackAvailable {
 			unpackHint = "Недоступно: рядом с программой не найден bslunpack.exe."
-			edtHint = unpackHint
 		}
 		return []menuCommand{
 			{"Добавить папку…", "Выбрать существующую папку, задать имя и режим работы (Локальный MCP / Сервер).", ready && a.config.Import == nil, a.add},
 			{"Добавить CF/CFE…", unpackHint, ready && caps.UnpackAvailable, a.importFile},
-			{"Добавить CF/CFE как проект EDT…", edtHint, ready && caps.UnpackAvailable && a.config.Import == nil, func() { a.importContainer(true) }},
 			{"Добавить справку платформы 1С…", "Выбрать файл shcntx_ru.hbk из папки bin установленной 1С для полной справки по типам и методам платформы.", ready && a.config.Import == nil, a.addPlatformHelp},
 		}
 	}

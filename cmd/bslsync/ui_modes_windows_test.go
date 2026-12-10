@@ -1,11 +1,17 @@
 package main
 
 import (
+	"context"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"bsl-sync-client/internal/syncclient"
+	"bsl-sync-client/projectindex"
 )
 
 func TestLocalOnlyRowHasNoOAuthNoise(t *testing.T) {
@@ -198,5 +204,150 @@ func TestRemovalRowStatusesAndNonBlockingAvailability(t *testing.T) {
 	a.signed = false
 	if row := a.buildRepoRow(unsigned); row.Status != "удаление ожидает входа (OAuth)" || row.Index != "—" {
 		t.Fatalf("unsigned pending row = %+v", row)
+	}
+}
+
+func TestReconcileReplacedFoldersOnStartupAndResetOnCheck(t *testing.T) {
+	dataDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "restored")
+	if err := os.Mkdir(repoDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actualID, err := projectindex.FolderID(root)
+	root.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := syncclient.OpenDatabase(filepath.Join(dataDir, "sync.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	cfg := syncclient.Config{
+		Projects: []syncclient.Project{
+			{Name: "restored", Folder: repoDir, FolderID: "00000000:0000000000000001"},
+		},
+	}
+	if err := saveConfig(dataDir, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	a := &application{
+		ctx:           context.Background(),
+		dir:           dataDir,
+		config:        cfg,
+		db:            db,
+		errors:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		tasks:         make(map[string]*task),
+		progress:      make(map[string]syncclient.Progress),
+		partialErrors: make(map[string]int),
+		patchStates:   make(map[string]repoPatchState),
+	}
+
+	// Startup reconciliation should reset stale FolderID and save settings.json.
+	a.reconcileReplacedFoldersOnStartup()
+	if a.config.Projects[0].FolderID != actualID {
+		t.Fatalf("startup FolderID = %q, want %q", a.config.Projects[0].FolderID, actualID)
+	}
+	loaded, err := loadConfig(dataDir)
+	if err != nil || loaded.Projects[0].FolderID != actualID {
+		t.Fatalf("persisted FolderID = %+v, err=%v", loaded.Projects, err)
+	}
+	if len(a.events) == 0 || !strings.Contains(a.events[0], "статус замены сброшен") {
+		t.Fatalf("expected startup recovery event, got: %v", a.events)
+	}
+
+	// Simulate manual check reset when FolderReplaced is set and directory disappears then returns.
+	missingDir := filepath.Join(t.TempDir(), "toggle")
+	a.config.Projects = []syncclient.Project{
+		{Name: "toggle", Folder: missingDir, FolderID: "stale-id"},
+	}
+	a.progress["toggle"] = syncclient.Progress{FolderReplaced: true, Message: "ошибка: " + syncclient.ErrFolderReplaced.Error()}
+	if a.resetReplacedFolders(0) {
+		t.Fatal("resetReplacedFolders must return false while folder is still absent")
+	}
+
+	if err := os.Mkdir(missingDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	root2, err := os.OpenRoot(missingDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actualID2, err := projectindex.FolderID(root2)
+	root2.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !a.resetReplacedFolders(0) {
+		t.Fatal("resetReplacedFolders must return true once folder is restored")
+	}
+	if a.config.Projects[0].FolderID != actualID2 {
+		t.Fatalf("reset FolderID = %q, want %q", a.config.Projects[0].FolderID, actualID2)
+	}
+	if a.progress["toggle"].FolderReplaced {
+		t.Fatal("FolderReplaced flag was not cleared")
+	}
+}
+
+func TestClassifyDroppedPaths(t *testing.T) {
+	base := t.TempDir()
+	subDir := filepath.Join(base, "my-repo")
+	if err := os.Mkdir(subDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfPath := filepath.Join(base, "Config.CF")
+	cfePath := filepath.Join(base, "Ext.cfe")
+	hbk1 := filepath.Join(base, "shcntx_ru.hbk")
+	hbk2 := filepath.Join(base, "shlang_ru.hbk")
+	txtPath := filepath.Join(base, "notes.txt")
+	for _, p := range []string{cfPath, cfePath, hbk1, hbk2, txtPath} {
+		if err := os.WriteFile(p, []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := []struct {
+		name     string
+		paths    []string
+		wantKind dropKind
+	}{
+		{"empty", nil, dropNone},
+		{"folder", []string{subDir}, dropFolder},
+		{"cf", []string{cfPath}, dropContainer},
+		{"cfe", []string{cfePath}, dropContainer},
+		{"hbk", []string{hbk1}, dropPlatformHelp},
+		{"multi_hbk_same_dir", []string{hbk1, hbk2}, dropPlatformHelp},
+		{"multi_mixed", []string{subDir, cfPath}, dropMultiple},
+		{"unsupported", []string{txtPath}, dropUnsupported},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := classifyDroppedPaths(tc.paths)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got.kind != tc.wantKind {
+				t.Fatalf("kind = %v, want %v", got.kind, tc.wantKind)
+			}
+		})
+	}
+}
+
+func TestAddCommandsUnifiedCFEntry(t *testing.T) {
+	a := &application{exe: filepath.Join(t.TempDir(), "BSLSyncClient.exe")}
+	cmds := a.commands(true)
+	if len(cmds) != 3 {
+		t.Fatalf("len(add commands) = %d, want 3: %+v", len(cmds), cmds)
+	}
+	if cmds[0].label != "Добавить папку…" || cmds[1].label != "Добавить CF/CFE…" || cmds[2].label != "Добавить справку платформы 1С…" {
+		t.Fatalf("unexpected add commands: %q, %q, %q", cmds[0].label, cmds[1].label, cmds[2].label)
 	}
 }

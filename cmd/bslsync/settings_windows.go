@@ -470,6 +470,9 @@ func (a *application) recordEvent(at time.Time, message string) {
 	if len(a.events) > maxEvents {
 		a.events = a.events[len(a.events)-maxEvents:]
 	}
+	if a.journal == nil {
+		return
+	}
 	_ = a.journal.SetText(strings.Join(a.events, "\r\n"))
 	end := int(win.SendMessage(a.journal.Handle(), win.WM_GETTEXTLENGTH, 0, 0))
 	a.journal.SetTextSelection(end, end)
