@@ -461,16 +461,11 @@ func (a *application) startRemoval(project syncclient.Project, previous <-chan s
 	config, auth := a.config, a.oauth
 	signed := a.signed && auth != nil
 	a.operations.Go(func() {
-		handedOff := false
-		defer func() {
-			if !handedOff {
-				cancel()
-			}
-		}()
 		if previous != nil {
 			select {
 			case <-previous:
 			case <-remCtx.Done():
+				cancel()
 				return
 			}
 		}
@@ -482,10 +477,14 @@ func (a *application) startRemoval(project syncclient.Project, previous <-chan s
 			err = syncclient.ErrLoginRequired
 		}
 		if remCtx.Err() != nil {
+			cancel()
 			return
 		}
-		a.runOnUI(func() {
+		// runOnUI posts asynchronously to the Windows message queue, so remCtx
+		// must stay alive until the UI callback hands off or finishes removal.
+		if !a.runOnUI(func() {
 			if remCtx.Err() != nil || a.removals[project.Name] != rem {
+				cancel()
 				return
 			}
 			if err != nil {
@@ -495,6 +494,7 @@ func (a *application) startRemoval(project syncclient.Project, previous <-chan s
 			index := a.projectIndex(project.Name)
 			if index < 0 {
 				delete(a.removals, project.Name)
+				cancel()
 				return
 			}
 			project = a.config.Projects[index]
@@ -506,7 +506,6 @@ func (a *application) startRemoval(project syncclient.Project, previous <-chan s
 					return
 				}
 			}
-			handedOff = true
 			a.operations.Go(func() {
 				defer cancel()
 				err := syncclient.RemoveProjectWithProgress(remCtx, config, auth, a.db, project, func(progress syncclient.RemovalProgress) {
@@ -533,7 +532,9 @@ func (a *application) startRemoval(project syncclient.Project, previous <-chan s
 				}
 				a.runOnUI(func() { a.finishRemoval(project, rem, err) })
 			})
-		})
+		}) {
+			cancel()
+		}
 	})
 }
 
@@ -542,6 +543,7 @@ func (a *application) finishRemoval(project syncclient.Project, rem *activeRemov
 		return
 	}
 	delete(a.removals, project.Name)
+	rem.cancel()
 
 	if err == nil {
 		index := a.projectIndex(project.Name)

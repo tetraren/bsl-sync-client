@@ -73,6 +73,7 @@ type application struct {
 	model         *repoTableModel
 
 	window                          *walk.MainWindow
+	uiDispatch                      func(func()) // optional test hook mimicking walk's async Synchronize
 	tray                            *walk.NotifyIcon
 	exit                            bool
 	session                         *walk.TextLabel
@@ -225,9 +226,21 @@ func run(startInTray bool) (runErr error) {
 	return nil
 }
 
-func (a *application) runOnUI(fn func()) {
-	if a.shuttingDown.Load() || a.ctx.Err() != nil || a.window == nil || a.window.IsDisposed() {
-		return
+func (a *application) runOnUI(fn func()) bool {
+	if a.shuttingDown.Load() || a.ctx.Err() != nil {
+		return false
+	}
+	if a.uiDispatch != nil {
+		a.uiDispatch(func() {
+			if a.shuttingDown.Load() || a.ctx.Err() != nil {
+				return
+			}
+			fn()
+		})
+		return true
+	}
+	if a.window == nil || a.window.IsDisposed() {
+		return false
 	}
 	a.window.Synchronize(func() {
 		if a.shuttingDown.Load() || a.ctx.Err() != nil || a.window == nil || a.window.IsDisposed() {
@@ -235,6 +248,7 @@ func (a *application) runOnUI(fn func()) {
 		}
 		fn()
 	})
+	return true
 }
 
 func (a *application) beginShutdown() {
