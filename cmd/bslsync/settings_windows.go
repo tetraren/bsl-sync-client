@@ -25,7 +25,7 @@ func (a *application) openSettings() {
 	var localPort, localCPUs *walk.NumberEdit
 	var localHeap *walk.ComboBox
 	var mcpURLEdit *walk.LineEdit
-	var startup, verifyOnStartup *walk.CheckBox
+	var startup, verifyOnStartup, checkUpdates *walk.CheckBox
 	var edtCLI, edtTemp *walk.LineEdit
 	var cache *walk.CheckBox
 	var ok, cancel *walk.PushButton
@@ -83,6 +83,12 @@ func (a *application) openSettings() {
 									Text:        "Проверять файлы репозиториев при старте",
 									Checked:     a.config.VerifyOnStartup,
 									ToolTipText: "При запуске выполнять полный обход файлов для сверки с индексом. Если галка снята, при старте открывается сохранённый индекс, а полную проверку можно запустить вручную в меню «Действия».",
+								}),
+								leftCheckBox(d.CheckBox{
+									AssignTo:    &checkUpdates,
+									Text:        "Проверять обновления при старте",
+									Checked:     a.config.CheckUpdatesOnStartup(),
+									ToolTipText: "При запуске проверять наличие новой версии BSLSuite на GitHub Releases.",
 								}),
 								d.Label{Text: "Папка данных и настроек"},
 								d.Composite{Layout: d.HBox{MarginsZero: true}, Children: []d.Widget{
@@ -233,6 +239,7 @@ func (a *application) openSettings() {
 							startup.Checked(),
 							starts,
 							verifyOnStartup.Checked(),
+							checkUpdates.Checked(),
 							edtCLI.Text(),
 							edtTemp.Text(),
 							cache.Checked(),
@@ -261,7 +268,7 @@ func (a *application) openSettings() {
 	}
 }
 
-func (a *application) applySettings(hub string, seconds, localPort int, localHeap string, localCPUs int, startup, previousStartup, verifyOnStartup bool, edtCLI, edtTemp string, cache bool) error {
+func (a *application) applySettings(hub string, seconds, localPort int, localHeap string, localCPUs int, startup, previousStartup, verifyOnStartup, checkUpdates bool, edtCLI, edtTemp string, cache bool) error {
 	if hub != "" {
 		probe := a.config
 		probe.Hub = hub
@@ -303,7 +310,8 @@ func (a *application) applySettings(hub string, seconds, localPort int, localHea
 	hubChanged := hub != a.config.Hub
 	intervalChanged := time.Duration(seconds)*time.Second != a.config.CheckInterval()
 	localChanged := localPort != a.config.EffectiveLocalPort() || localHeap != strings.TrimSpace(a.config.LocalJavaHeap) || localCPUs != a.config.LocalJavaCPUs
-	if !hubChanged && !intervalChanged && !localChanged && verifyOnStartup == a.config.VerifyOnStartup && edtCLI == a.config.EDTCLI && edtTemp == a.config.EDTTempDir && cache == !a.config.DisableUnpackCache {
+	updateCheckChanged := checkUpdates != a.config.CheckUpdatesOnStartup()
+	if !hubChanged && !intervalChanged && !localChanged && !updateCheckChanged && verifyOnStartup == a.config.VerifyOnStartup && edtCLI == a.config.EDTCLI && edtTemp == a.config.EDTTempDir && cache == !a.config.DisableUnpackCache {
 		return nil
 	}
 
@@ -317,6 +325,7 @@ func (a *application) applySettings(hub string, seconds, localPort int, localHea
 	next.LocalJavaHeap = localHeap
 	next.LocalJavaCPUs = localCPUs
 	next.VerifyOnStartup = verifyOnStartup
+	next.DisableUpdateCheck = !checkUpdates
 	next.EDTCLI = edtCLI
 	next.EDTTempDir = edtTemp
 	next.DisableUnpackCache = !cache
@@ -345,6 +354,9 @@ func (a *application) applySettings(hub string, seconds, localPort int, localHea
 	if localChanged {
 		a.recordEvent(time.Now(), fmt.Sprintf("Параметры локального MCP обновлены (порт %d)", localPort))
 		a.refreshLocalProjects()
+	}
+	if updateCheckChanged {
+		a.checkSuiteUpdateOnStartup()
 	}
 	a.updateSession("")
 	a.updateLocalHeader()

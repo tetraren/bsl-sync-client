@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Как подключить базу 1С для чтения данных — BSL Sync Client</title>
+  <style>
+    :root {
+      --bg: #f6f8fa;
+      --card: #ffffff;
+      --text: #1f2328;
+      --muted: #59636e;
+      --border: #d0d7de;
+      --accent: #0969da;
+      --accent-bg: #ddf4ff;
+      --warn-bg: #fff8c5;
+      --warn-border: #d4a72c;
+      --warn-text: #4d2d00;
+      --ok-bg: #dafbe1;
+      --ok-border: #2da44e;
+      --code-bg: #eff1f3;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 32px 20px 56px;
+      font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+    }
+    .container { max-width: 860px; margin: 0 auto; }
+    header { margin-bottom: 24px; }
+    h1 { margin: 0 0 8px; font-size: 26px; font-weight: 600; }
+    .subtitle { margin: 0; color: var(--muted); font-size: 15px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px 24px;
+      margin-bottom: 18px;
+      box-shadow: 0 1px 2px rgba(31, 35, 40, 0.04);
+    }
+    h2 { margin: 0 0 12px; font-size: 19px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--accent-bg);
+      color: var(--accent);
+    }
+    ol, ul { margin: 0; padding-left: 22px; }
+    li { margin-bottom: 8px; }
+    code {
+      font-family: "Cascadia Mono", Consolas, monospace;
+      font-size: 13px;
+      background: var(--code-bg);
+      padding: 2px 6px;
+      border-radius: 5px;
+    }
+    .callout {
+      border-radius: 8px;
+      padding: 12px 16px;
+      margin-top: 12px;
+      font-size: 14px;
+    }
+    .callout-ok { background: var(--ok-bg); border: 1px solid var(--ok-border); }
+    .callout-warn { background: var(--warn-bg); border: 1px solid var(--warn-border); color: var(--warn-text); }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 14px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Как подключить базу 1С к ИИ (bsl_data MCP)</h1>
+      <p class="subtitle">Чтение живых данных через язык запросов 1С без изменения основной конфигурации</p>
+    </header>
+
+    <section class="card">
+      <h2><span class="badge">Шаг 1</span> Установите расширение <code>BSLDataMCP.cfe</code></h2>
+      <ol>
+        <li>Откройте информационную базу в Конфигураторе (или в 1С:Предприятие → <em>Функции для технического специалиста → Управление расширениями конфигурации</em>).</li>
+        <li>Добавьте расширение из файла <code>BSLDataMCP.cfe</code>, который лежит рядом с <code>BSLSyncClient.exe</code>.</li>
+        <li>Оставьте включённым <strong>Безопасный режим</strong> — расширение работает в безопасном режиме, без привилегированного режима и без заимствования объектов основной конфигурации.</li>
+        <li>Примените расширение (обновите конфигурацию БД — реструктуризация таблиц не требуется, так как расширение не содержит собственных таблиц).</li>
+      </ol>
+      <div class="callout callout-ok">
+        Расширение поддерживает только чтение через <code>Новый Запрос</code> (включая временные таблицы <code>ПОМЕСТИТЬ</code>). Выполнение произвольного BSL-кода и запись данных в нём отсутствуют.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2><span class="badge">Шаг 2</span> Настройте пользователя ИБ</h2>
+      <ul>
+        <li>Если используется пользователь разработчика с <code>ПолныеПрава</code> — дополнительных настроек ролей обычно не требуется.</li>
+        <li>Если создаётся отдельный ограниченный пользователь (например, <code>ai_reader</code>), назначьте ему:
+          <ol>
+            <li>роль(и) основной конфигурации с нужными правами на чтение объектов и RLS;</li>
+            <li>роль расширения <strong><code>bsldata_ОсновнаяРоль</code></strong> (она даёт право вызова HTTP-сервиса <code>bsldata_API</code> и не расширяет доступ к таблицам основной конфигурации).</li>
+          </ol>
+        </li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2><span class="badge">Шаг 3</span> Добавьте базу в BSL Sync Client</h2>
+      <ol>
+        <li>В главном окне нажмите <strong>Добавить ▾ → Добавить базу 1С…</strong>.</li>
+        <li>Выберите базу из выпадающего списка <code>Из списка 1С (ibases.v8i)</code> — название, строка подключения и подходящая 64-битная версия платформы подставятся автоматически.</li>
+        <li>Укажите логин и пароль пользователя ИБ (пароль шифруется локально через Windows DPAPI и не сохраняется в открытом виде).</li>
+        <li>Выберите режим: <strong>Встроенный lite-apache</strong> (быстрая локальная публикация только одного HTTP-сервиса, требует компонент 1С <em>«Модули расширения веб-сервера»</em> — файл <code>wsap24.dll</code>) или <strong>Внешний URL</strong> (если база уже опубликована по HTTPS).</li>
+        <li>Нажмите <strong>Сохранить</strong> — клиент сразу проверит подключение.</li>
+      </ol>
+    </section>
+
+    <section class="card">
+      <h2><span class="badge">Важно</span> Работа с файловой базой и реструктуризацией</h2>
+      <ul>
+        <li>Встроенный <code>lite-apache</code> запускается <strong>лениво</strong> — только при первом обращении ИИ — и автоматически останавливается после 30 секунд простоя.</li>
+        <li>Если Конфигуратору нужен монопольный доступ к файловой ИБ прямо сейчас, нажмите правой кнопкой по базе в списке и выберите <strong>«Отпустить базу»</strong> — процесс <code>lite-apache</code> остановится мгновенно и освободит <code>1Cv8.1CD</code>.</li>
+        <li>После завершения работ в Конфигураторе выберите <strong>«Вернуть в работу»</strong>.</li>
+      </ul>
+      <div class="callout callout-warn">
+        Для каждой активной базы запускается отдельный изолированный процесс <code>lite-apache</code>. Остановка или реструктуризация одной базы не прерывает работу ИИ со второй базой.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Статусы базы в таблице</h2>
+      <table>
+        <thead>
+          <tr><th>Статус</th><th>Что означает</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Подключена</strong></td><td>Проверка пройдена, канал MCP активен; при простое процесс <code>lite-apache</code> может спать и сам проснётся на запросе.</td></tr>
+          <tr><td><strong>Ожидает проверки</strong></td><td>База добавлена и зарегистрирована в MCP, но ещё не проверялась.</td></tr>
+          <tr><td><strong>Выполняется запрос</strong></td><td>Прямо сейчас в 1С выполняется запрос от агента (параллельность — 1 запрос на базу).</td></tr>
+          <tr><td><strong>Обслуживание (отпущена)</strong></td><td>База освобождена пользователем для Конфигуратора/реструктуризации, запросы ИИ временно отклоняются.</td></tr>
+          <tr><td><strong>Нет связи с MCP</strong></td><td>Локальный MCP или серверный BSL Hub сейчас не подключён.</td></tr>
+          <tr><td><strong>Ошибка / Заблокирована</strong></td><td>Сбой запуска, ошибка доступа или повторный таймаут — проверьте детали в строке состояния и нажмите «Сброс» / «Проверить».</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </div>
+</body>
+</html>

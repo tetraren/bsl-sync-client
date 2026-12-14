@@ -37,4 +37,5 @@ jobs:
             dist/BSLSyncClient.exe
             dist/BSLSyncClient.exe.sha256
             dist/how-to-patch.html
+            dist/how-to-connect-db.html
           generate_release_notes: true

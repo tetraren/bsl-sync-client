@@ -717,7 +717,7 @@ func modeTileOptions(modes projectModesChoice, includeDiskOnly bool) []choiceTil
 	if !modes.localAvail {
 		localSub = "Недоступен (нет компонентов)"
 	}
-	remoteSub := "Командный сервер"
+	remoteSub := "С копированием"
 	if !modes.remoteAvail {
 		if strings.Contains(modes.remoteLabel, "не указан") {
 			remoteSub = "Не настроен"
@@ -767,4 +767,58 @@ func defaultModeTileID(modes projectModesChoice, includeDiskOnly bool) string {
 	default:
 		return ""
 	}
+}
+
+func dataSourceModeTileOptions(modes projectModesChoice, allowLocal, allowRemote bool) []choiceTileOption {
+	localEnabled := modes.localAvail || allowLocal
+	remoteEnabled := modes.remoteAvail || allowRemote
+
+	localSub := "На этом ПК"
+	localTip := "Доступ к базе 1С через локальный MCP-сервер на этом ПК."
+	if !modes.localAvail {
+		localSub = "Недоступен (нет компонентов)"
+		localTip = modes.localLabel
+	}
+
+	remoteSub := "На сервере"
+	remoteTip := "Доступ к базе 1С через серверный BSL Hub (напрямую с сервера или через релей)."
+	if !modes.remoteAvail {
+		if strings.Contains(modes.remoteLabel, "не указан") {
+			remoteSub = "Не настроен"
+		} else {
+			remoteSub = "Требуется вход OAuth"
+		}
+		remoteTip = modes.remoteLabel
+	}
+
+	return []choiceTileOption{
+		{
+			ID:       "local",
+			Title:    "Локальный MCP",
+			Subtitle: localSub,
+			Tooltip:  localTip,
+			Icon:     tileIconLocal,
+			Enabled:  localEnabled,
+		},
+		{
+			ID:       "remote",
+			Title:    "Сервер BSL Hub",
+			Subtitle: remoteSub,
+			Tooltip:  remoteTip,
+			Icon:     tileIconServer,
+			Enabled:  remoteEnabled,
+		},
+	}
+}
+
+func defaultDataSourceModeTileID(modes projectModesChoice, initialLocal, initialRemote, isNew bool) string {
+	if !isNew {
+		switch {
+		case initialRemote && !initialLocal:
+			return "remote"
+		case initialLocal:
+			return "local"
+		}
+	}
+	return defaultModeTileID(modes, false)
 }

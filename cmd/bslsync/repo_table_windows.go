@@ -10,13 +10,30 @@ import (
 	"github.com/lxn/walk"
 )
 
+type rowKind uint8
+
+const (
+	rowNone rowKind = iota
+	rowProject
+	rowDataSource
+	rowServerDirect
+	rowImport
+)
+
+type rowKey struct {
+	Kind rowKind
+	ID   string
+}
+
 type repoRow struct {
-	ProjectName string // empty for an in-progress import row before registration
-	Display     string
-	Mode        string
-	Status      string
-	Index       string
-	Folder      string
+	Key          rowKey
+	ProjectName  string // non-empty only for project rows
+	DataSourceID string // non-empty only for 1C data source rows
+	Display      string
+	Mode         string
+	Status       string
+	Index        string
+	Folder       string
 }
 
 type repoTableModel struct {
@@ -59,7 +76,7 @@ func (m *repoTableModel) setRows(rows []repoRow) bool {
 		sameOrder := true
 		first, last := -1, -1
 		for i := range rows {
-			if m.rows[i].ProjectName != rows[i].ProjectName {
+			if m.rows[i].Key != rows[i].Key {
 				sameOrder = false
 				break
 			}
@@ -107,6 +124,7 @@ func projectModeLabel(project syncclient.Project) string {
 
 func (a *application) buildRepoRow(project syncclient.Project) repoRow {
 	row := repoRow{
+		Key:         rowKey{Kind: rowProject, ID: project.Name},
 		ProjectName: project.Name,
 		Display:     project.Name,
 		Mode:        projectModeLabel(project),
@@ -259,6 +277,7 @@ func (a *application) buildConversionRow() repoRow {
 		name = filepath.Base(a.conversion.folder)
 	}
 	return repoRow{
+		Key:         rowKey{Kind: rowImport, ID: a.conversion.folder},
 		ProjectName: "",
 		Display:     name,
 		Mode:        "Импорт",

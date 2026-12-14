@@ -344,11 +344,11 @@ func TestClassifyDroppedPaths(t *testing.T) {
 func TestAddCommandsUnifiedCFEntry(t *testing.T) {
 	a := &application{exe: filepath.Join(t.TempDir(), "BSLSyncClient.exe")}
 	cmds := a.commands(true)
-	if len(cmds) != 3 {
-		t.Fatalf("len(add commands) = %d, want 3: %+v", len(cmds), cmds)
+	if len(cmds) != 5 {
+		t.Fatalf("len(add commands) = %d, want 5: %+v", len(cmds), cmds)
 	}
-	if cmds[0].label != "Добавить папку…" || cmds[1].label != "Добавить CF/CFE…" || cmds[2].label != "Добавить справку платформы 1С…" {
-		t.Fatalf("unexpected add commands: %q, %q, %q", cmds[0].label, cmds[1].label, cmds[2].label)
+	if cmds[0].label != "Добавить папку…" || cmds[1].label != "Добавить CF/CFE…" || cmds[2].label != "Добавить справку платформы 1С…" || cmds[3].label != "" || cmds[4].label != "Добавить базу 1С…" {
+		t.Fatalf("unexpected add commands: %+v", cmds)
 	}
 }
 
@@ -417,5 +417,97 @@ func TestChoiceTileIconsRenderNonEmpty(t *testing.T) {
 		if badge.Bounds().Dx() != 16 || badge.Bounds().Dy() != 16 {
 			t.Fatalf("check badge unexpected bounds: %v", badge.Bounds())
 		}
+	}
+}
+
+func TestVersionLinkFormattingAndState(t *testing.T) {
+	if got := versionLinkText("0.2.13", false); got != "v0.2.13" {
+		t.Fatalf("default text = %q, want %q", got, "v0.2.13")
+	}
+	if got := versionLinkText("0.2.13", true); got != "v0.2.13 (доступно обновление)" {
+		t.Fatalf("update text = %q, want %q", got, "v0.2.13 (доступно обновление)")
+	}
+	if got := versionLinkText("", false); got != "BSLSuite" {
+		t.Fatalf("empty version text = %q, want %q", got, "BSLSuite")
+	}
+	if tip := versionLinkTooltip("0.2.13", "0.2.14", true); !strings.Contains(tip, "v0.2.13") || !strings.Contains(tip, "v0.2.14") {
+		t.Fatalf("update tooltip = %q", tip)
+	}
+
+	w := newVersionLinkWidget("0.2.13", nil)
+	w.SetUpdate("0.2.14", true)
+	if !w.updateAvailable || w.latestVersion != "0.2.14" {
+		t.Fatalf("SetUpdate(true) state = (%v, %q)", w.updateAvailable, w.latestVersion)
+	}
+	w.SetUpdate("", false)
+	if w.updateAvailable || w.latestVersion != "" {
+		t.Fatalf("SetUpdate(false) state = (%v, %q)", w.updateAvailable, w.latestVersion)
+	}
+
+	empty := newVersionLinkWidget("", nil)
+	empty.SetUpdate("0.2.14", true)
+	if empty.updateAvailable {
+		t.Fatal("empty currentVersion must never enter updateAvailable state")
+	}
+
+	shortSize, err := measureSegoeUITextPixels(96, 9, false, versionLinkText("0.2.13", false))
+	if err != nil {
+		t.Fatalf("measure short: %v", err)
+	}
+	updateSize, err := measureSegoeUITextPixels(96, 9, true, versionLinkText("0.2.13", true))
+	if err != nil {
+		t.Fatalf("measure update: %v", err)
+	}
+	if shortSize.Width < 30 || shortSize.Width > 120 {
+		t.Fatalf("short version link width = %d px, expected compact width in [30, 120]", shortSize.Width)
+	}
+	if updateSize.Width <= shortSize.Width+60 || updateSize.Width > 360 {
+		t.Fatalf("update version link width = %d px (short=%d px), expected compact width in (%d, 360]", updateSize.Width, shortSize.Width, shortSize.Width+60)
+	}
+}
+
+func TestDataSourceModeTileOptionsNoCopyTextAndExclusive(t *testing.T) {
+	modes := projectModesChoice{
+		localAvail:  true,
+		remoteAvail: true,
+		localLabel:  "Локальный MCP",
+		remoteLabel: "На сервере (BSL Hub)",
+		defaultLoc:  true,
+	}
+	opts := dataSourceModeTileOptions(modes, false, false)
+	if len(opts) != 2 {
+		t.Fatalf("len(opts) = %d, want 2", len(opts))
+	}
+	for _, opt := range opts {
+		combined := strings.ToLower(opt.Title + " " + opt.Subtitle + " " + opt.Tooltip)
+		if strings.Contains(combined, "копир") {
+			t.Fatalf("data source tile %q must not mention copying: %+v", opt.ID, opt)
+		}
+		if !opt.Enabled {
+			t.Fatalf("expected tile %q enabled", opt.ID)
+		}
+	}
+	if got := defaultDataSourceModeTileID(modes, false, true, false); got != "remote" {
+		t.Fatalf("editing remote DB default tile = %q, want remote", got)
+	}
+	if got := defaultDataSourceModeTileID(modes, true, false, false); got != "local" {
+		t.Fatalf("editing local DB default tile = %q, want local", got)
+	}
+	// Editing a remote DB while remote is temporarily unavailable keeps remote selectable.
+	modes.remoteAvail = false
+	optsEdit := dataSourceModeTileOptions(modes, false, true)
+	if !optsEdit[1].Enabled {
+		t.Fatal("expected existing remote tile to remain enabled when editing")
+	}
+
+	names, checked := collectDialogRepoNames(
+		[]syncclient.Project{{Name: "erp"}, {Name: "zup"}},
+		[]string{"zup", "legacy-repo"},
+	)
+	if strings.Join(names, ",") != "erp,zup,legacy-repo" {
+		t.Fatalf("collectDialogRepoNames = %v", names)
+	}
+	if checked["erp"] || !checked["zup"] || !checked["legacy-repo"] {
+		t.Fatalf("checked map = %v", checked)
 	}
 }

@@ -56,6 +56,7 @@ type LocalCapabilities struct {
 	HubPath         string
 	UnpackPath      string
 	Missing         []string
+	SuiteVersion    string
 	HubVersion      string
 	AnalyzerVersion string
 	JavaVersion     string
@@ -89,13 +90,17 @@ func DetectLocalCapabilities(executableDir string) LocalCapabilities {
 	caps.UnpackAvailable = check(caps.UnpackPath, "")
 
 	if raw, err := os.ReadFile(filepath.Join(exe, "versions.json")); err == nil {
+		raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 		var manifest struct {
+			Version    string `json:"version"`
+			Package    string `json:"package"`
 			Components []struct {
 				File    string `json:"file"`
 				Version string `json:"version"`
 			} `json:"components"`
 		}
 		if json.Unmarshal(raw, &manifest) == nil {
+			caps.SuiteVersion = extractSuiteVersionFromManifest(manifest.Version, manifest.Package)
 			for _, item := range manifest.Components {
 				switch strings.ToLower(item.File) {
 				case "bslls-sqlite.jar", "bsllsmod.jar":
@@ -148,6 +153,9 @@ type ProjectStatus struct {
 func (r *LocalRuntime) HubVersion() string      { return r.hubVersion }
 func (r *LocalRuntime) AnalyzerVersion() string { return r.analyzerVersion }
 func (r *LocalRuntime) MCPURL() string          { return r.base + "/mcp" }
+func (r *LocalRuntime) DataRelayEndpoint() (wsURL, token string) {
+	return "ws" + strings.TrimPrefix(r.base, "http") + "/local/v1/data-relay", r.token
+}
 func (r *LocalRuntime) JavaHeap() string        { return r.javaHeap }
 func (r *LocalRuntime) JavaCPUs() int           { return r.javaCPUs }
 

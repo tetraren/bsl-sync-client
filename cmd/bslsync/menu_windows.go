@@ -22,15 +22,24 @@ func (a *application) commands(add bool) []menuCommand {
 	ready := a.available()
 	caps := a.detectLocalCapabilities()
 	if add {
+		canAddRepo := ready && a.config.Import == nil && len(a.config.Projects) < 32
 		unpackHint := "Распаковать конфигурацию или расширение в XML или преобразовать в проект 1C:EDT и сразу подключить."
 		if !caps.UnpackAvailable {
 			unpackHint = "Недоступно: рядом с программой не найден bslunpack.exe."
 		}
 		return []menuCommand{
-			{"Добавить папку…", "Выбрать существующую папку, задать имя и режим работы (Локальный MCP / Сервер).", ready && a.config.Import == nil, a.add},
-			{"Добавить CF/CFE…", unpackHint, ready && caps.UnpackAvailable, a.importFile},
-			{"Добавить справку платформы 1С…", "Выбрать файл shcntx_ru.hbk из папки bin установленной 1С для полной справки по типам и методам платформы.", ready && a.config.Import == nil, a.addPlatformHelp},
+			{"Добавить папку…", "Выбрать существующую папку, задать имя и режим работы (Локальный MCP / Сервер).", canAddRepo, a.add},
+			{"Добавить CF/CFE…", unpackHint, canAddRepo && caps.UnpackAvailable, a.importFile},
+			{"Добавить справку платформы 1С…", "Выбрать файл shcntx_ru.hbk из папки bin установленной 1С для полной справки по типам и методам платформы.", canAddRepo, a.addPlatformHelp},
+			{},
+			{"Добавить базу 1С…", "Подключить живую базу 1С для read-only запросов ИИ (bsl_data MCP).", ready && a.config.Import == nil, a.addDataSource},
 		}
+	}
+	if _, ds, ok := a.selectedDataSource(); ok {
+		return a.dataSourceCommands(ds, ready)
+	}
+	if src, ok := a.selectedServerDirect(); ok {
+		return a.serverDirectCommands(src, ready)
 	}
 	i, _ := a.selected()
 	removing := i >= 0 && a.isRemoving(a.config.Projects[i].Name)
@@ -62,6 +71,12 @@ func (a *application) commands(add bool) []menuCommand {
 		}
 	}
 	return []menuCommand{
+		{"Скопировать имя", "Скопировать имя репозитория в буфер обмена для указания ИИ-агенту.", i >= 0, func() {
+			if idx, _ := a.selected(); idx >= 0 {
+				name := a.config.Projects[idx].Name
+				a.copyToClipboard(name, "Имя скопировано: "+name)
+			}
+		}},
 		{"Открыть папку в проводнике", "Открыть каталог исходников выбранного репозитория.", i >= 0, func() {
 			if idx, _ := a.selected(); idx >= 0 {
 				a.openFolderInExplorer(a.config.Projects[idx].Folder)
@@ -159,8 +174,7 @@ func (a *application) installContextMenu() {
 		if a.conversion != nil {
 			return 0
 		}
-		i, _ := a.selected()
-		if i < 0 {
+		if key, ok := a.selectedRow(); !ok || (key.Kind != rowProject && key.Kind != rowDataSource) {
 			return 0
 		}
 		pt := win.POINT{X: int32(win.GET_X_LPARAM(l)), Y: int32(win.GET_Y_LPARAM(l))}

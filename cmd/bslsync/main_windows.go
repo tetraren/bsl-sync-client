@@ -52,9 +52,10 @@ type application struct {
 	diff        *patchdiff.Store
 	errors      *slog.Logger
 	oauth       *syncclient.OAuth
-	signed      bool
-	stopVersion context.CancelFunc
-	busy        bool
+	signed          bool
+	stopVersion     context.CancelFunc
+	stopUpdateCheck context.CancelFunc
+	busy            bool
 	dropHandling bool
 	cancelAuth  context.CancelFunc
 	operations  sync.WaitGroup
@@ -86,13 +87,15 @@ type application struct {
 	events                          []string
 	lastJournalError                string
 	addButton, actionsButton, check, patchButton *walk.PushButton
-	statusBarItem                   *walk.StatusBarItem
-	statusHint                      string
+	versionLink                                  *versionLinkWidget
+	statusLabel                                  *walk.Label
+	statusHint                                   string
 	conversion                      *conversion
 	local                           *localClient
 	localInfo                       localRuntimeInfo
 	localProgress                   map[string]syncclient.ProjectStatus
 	localTrackers                   map[string]*localEventTracker
+	dataLayer                       *dataAppLayer
 }
 
 func main() {
@@ -172,10 +175,17 @@ func run(startInTray bool) (runErr error) {
 		patchSem:      make(chan struct{}, 1),
 		model:         &repoTableModel{},
 	}
+	a.versionLink = newVersionLinkWidget(syncclient.ReadSuiteVersion(filepath.Dir(exe)), func(target string) {
+		if err := openBrowser(target); err != nil {
+			a.showError(err)
+		}
+	})
 	a.reconcileStaleImportOnStartup()
 	if err := a.createWindow(icon); err != nil {
+		a.versionLink.Dispose()
 		return err
 	}
+	defer a.versionLink.Dispose()
 	defer a.window.Dispose()
 	if err := a.createTray(icon); err != nil {
 		return err
@@ -189,9 +199,11 @@ func run(startInTray bool) (runErr error) {
 	a.updateLocalHeader()
 	a.updatePauseButton()
 	a.restartWorkers()
+	a.startDataLayer()
 	a.resumePendingRemovals()
 	a.checkInactiveFolders()
 	a.refreshAllPatchStates()
+	a.checkSuiteUpdateOnStartup()
 	if !startInTray {
 		a.show()
 	}
@@ -199,6 +211,9 @@ func run(startInTray bool) (runErr error) {
 	a.beginShutdown()
 	// Terminate local child processes (bsl-sync-hub.exe and java.exe) immediately and wait for exit
 	// confirmation before finishing process teardown.
+	if a.dataLayer != nil {
+		a.dataLayer.stopAll()
+	}
 	if a.local != nil {
 		a.local.stopRuntime()
 	}
@@ -262,9 +277,15 @@ func (a *application) beginShutdown() {
 	if a.cancelAuth != nil {
 		a.cancelAuth()
 	}
+	if a.stopUpdateCheck != nil {
+		a.stopUpdateCheck()
+	}
 	a.cancelRemovals()
 	if a.local != nil {
 		a.local.signal()
+	}
+	if a.dataLayer != nil {
+		a.dataLayer.notifyChanged()
 	}
 }
 
@@ -284,31 +305,30 @@ func (a *application) createWindow(icon *walk.Icon) error {
 		Visible:  false,
 		MinSize:     d.Size{Width: 780, Height: 480},
 		Size:        d.Size{Width: 900, Height: 600},
-		Layout:      d.VBox{Margins: d.Margins{Left: 14, Top: 12, Right: 14, Bottom: 10}, Spacing: 10},
+		Layout:      d.VBox{Margins: d.Margins{Left: 14, Top: 12, Right: 14, Bottom: 8}, Spacing: 8},
 		OnDropFiles: a.onDropFiles,
-		StatusBarItems: []d.StatusBarItem{
-			{AssignTo: &a.statusBarItem, Text: "Готово", Width: 760},
-		},
 		Children: []d.Widget{
 			d.GroupBox{
-				Title:  "Подключения",
-				Layout: d.VBox{Margins: d.Margins{Left: 10, Top: 6, Right: 10, Bottom: 8}, Spacing: 6},
+				Title:   "Подключения",
+				MaxSize: d.Size{Height: 88},
+				Layout:  d.VBox{Margins: d.Margins{Left: 10, Top: 6, Right: 10, Bottom: 8}, Spacing: 6},
 				Children: []d.Widget{
-					d.Composite{Layout: d.HBox{MarginsZero: true, Spacing: 8}, Children: []d.Widget{
+					d.Composite{MaxSize: d.Size{Height: 26}, Layout: d.HBox{MarginsZero: true, Spacing: 8}, Children: []d.Widget{
 						d.TextLabel{
 							AssignTo:      &a.localSession,
 							Text:          "Локальный MCP: проверка…",
 							MinSize:       d.Size{Width: 260},
+							MaxSize:       d.Size{Height: 24},
 							StretchFactor: 1000,
 							NoPrefix:      true,
-							TextAlignment: d.AlignHNearVNear,
+							TextAlignment: d.AlignHNearVCenter,
 						},
 						d.PushButton{
 							AssignTo:    &a.copyMCPButton,
 							Text:        "Копировать URL",
 							MinSize:     d.Size{Width: 112},
 							MaxSize:     d.Size{Width: 112},
-							Alignment:   d.AlignHNearVNear,
+							Alignment:   d.AlignHNearVCenter,
 							ToolTipText: "Скопировать адрес локального MCP (Streamable HTTP) в буфер обмена.",
 							OnClicked: func() {
 								url := a.config.LocalMCPURL()
@@ -323,32 +343,34 @@ func (a *application) createWindow(icon *walk.Icon) error {
 							ToolTipText: "Настроить локальный MCP, адрес сервера BSL Hub, интервал проверки и импорт CF/CFE.",
 							MinSize:     d.Size{Width: 96},
 							MaxSize:     d.Size{Width: 96},
-							Alignment:   d.AlignHNearVNear,
+							Alignment:   d.AlignHNearVCenter,
 							OnClicked:   a.openSettings,
 						},
 					}},
-					d.Composite{Layout: d.HBox{MarginsZero: true, Spacing: 8}, Children: []d.Widget{
+					d.Composite{MaxSize: d.Size{Height: 26}, Layout: d.HBox{MarginsZero: true, Spacing: 8}, Children: []d.Widget{
 						d.TextLabel{
 							AssignTo:      &a.session,
 							Text:          "Сервер BSL Hub: проверка…",
 							MinSize:       d.Size{Width: 260},
+							MaxSize:       d.Size{Height: 24},
 							StretchFactor: 1000,
 							NoPrefix:      true,
-							TextAlignment: d.AlignHNearVNear,
+							TextAlignment: d.AlignHNearVCenter,
 						},
 						d.PushButton{
 							AssignTo:  &a.sign,
 							Text:      "Войти",
 							MinSize:   d.Size{Width: 96},
 							MaxSize:   d.Size{Width: 96},
-							Alignment: d.AlignHNearVNear,
+							Alignment: d.AlignHNearVCenter,
 							OnClicked: a.toggleSignIn,
 						},
 					}},
 				},
 			},
 			d.VSplitter{
-				HandleWidth: 7,
+				HandleWidth:   7,
+				StretchFactor: 1000,
 				Children: []d.Widget{
 					d.GroupBox{
 						Title:  "Репозитории",
@@ -360,6 +382,7 @@ func (a *application) createWindow(icon *walk.Icon) error {
 								AlternatingRowBG: true,
 								ColumnsOrderable: false,
 								MinSize:          d.Size{Height: 150},
+								StretchFactor:    1000,
 								Columns: []d.TableViewColumn{
 									{Title: "Репозиторий", Width: 170},
 									{Title: "Режим", Width: 145},
@@ -367,24 +390,48 @@ func (a *application) createWindow(icon *walk.Icon) error {
 									{Title: "Индекс", Width: 155},
 								},
 								OnCurrentIndexChanged: a.showSelection,
-								OnItemActivated:       a.editProjectModes,
+								OnItemActivated: func() {
+									if _, ds, ok := a.selectedDataSource(); ok {
+										a.editDataSourceByID(ds.ID)
+										return
+									}
+									if src, ok := a.selectedServerDirect(); ok {
+										if !src.ReadOnly {
+											a.editServerDirectByID(src.ID)
+										}
+										return
+									}
+									a.editProjectModes()
+								},
 							},
-							d.Composite{Layout: d.HBox{MarginsZero: true, Spacing: 8}, Children: []d.Widget{
-								d.Label{AssignTo: &a.repoLocation, Text: "Выберите репозиторий или нажмите «Добавить»"},
+							d.Composite{MinSize: d.Size{Height: 26}, MaxSize: d.Size{Height: 26}, Layout: d.HBox{MarginsZero: true, Spacing: 8}, Children: []d.Widget{
+								d.Label{
+									AssignTo:     &a.repoLocation,
+									Text:         "Выберите репозиторий или базу 1С либо нажмите «Добавить ▾»",
+									EllipsisMode: d.EllipsisEnd,
+								},
 								d.HSpacer{},
 								d.PushButton{
 									AssignTo:    &a.openFolderButton,
 									Text:        "Открыть папку",
+									MinSize:     d.Size{Width: 108},
+									MaxSize:     d.Size{Width: 108},
 									Enabled:     false,
-									ToolTipText: "Открыть папку выбранного репозитория в Проводнике Windows.",
+									ToolTipText: "Открыть папку выбранного репозитория или файловой базы 1С в Проводнике Windows.",
 									OnClicked: func() {
+										if _, ds, ok := a.selectedDataSource(); ok {
+											if dir := a.dataSourceLocalFolder(ds); dir != "" {
+												a.openFolderInExplorer(dir)
+											}
+											return
+										}
 										if idx, _ := a.selected(); idx >= 0 {
 											a.openFolderInExplorer(a.config.Projects[idx].Folder)
 										}
 									},
 								},
 							}},
-							d.Composite{Layout: d.HBox{MarginsZero: true, Spacing: 8}, Children: []d.Widget{
+							d.Composite{MaxSize: d.Size{Height: 28}, Layout: d.HBox{MarginsZero: true, Spacing: 8}, Children: []d.Widget{
 								d.PushButton{
 									AssignTo:    &a.addButton,
 									Text:        "Добавить ▾",
@@ -426,8 +473,8 @@ func (a *application) createWindow(icon *walk.Icon) error {
 						Title:  "События",
 						Layout: d.VBox{Margins: d.Margins{Left: 10, Top: 6, Right: 10, Bottom: 8}, Spacing: 6},
 						Children: []d.Widget{
-							d.TextEdit{AssignTo: &a.journal, ReadOnly: true, VScroll: true, MinSize: d.Size{Height: 120}},
-							d.Composite{Layout: d.HBox{MarginsZero: true, Spacing: 8}, Children: []d.Widget{
+							d.TextEdit{AssignTo: &a.journal, ReadOnly: true, VScroll: true, MinSize: d.Size{Height: 120}, StretchFactor: 1000},
+							d.Composite{MaxSize: d.Size{Height: 28}, Layout: d.HBox{MarginsZero: true, Spacing: 8}, Children: []d.Widget{
 								d.HSpacer{},
 								d.PushButton{
 									Text:        "Копировать",
@@ -455,11 +502,26 @@ func (a *application) createWindow(icon *walk.Icon) error {
 					},
 				},
 			},
+			d.Composite{
+				MinSize: d.Size{Height: 22},
+				MaxSize: d.Size{Height: 22},
+				Layout:  d.HBox{Margins: d.Margins{Top: 2}, Spacing: 12},
+				Children: []d.Widget{
+					a.versionLink.widgetDecl(),
+					d.HSpacer{},
+					d.Label{
+						AssignTo:     &a.statusLabel,
+						Text:         "Готово",
+						EllipsisMode: d.EllipsisEnd,
+					},
+				},
+			},
 		},
 	}
 	if err := window.Create(); err != nil {
 		return err
 	}
+	a.versionLink.syncWidget()
 	a.installContextMenu()
 	a.window.Closing().Attach(func(cancel *bool, reason walk.CloseReason) {
 		if !a.exit && reason == walk.CloseReasonUser {
@@ -560,11 +622,11 @@ func (a *application) setStatusHint(text string) {
 }
 
 func (a *application) updateStatusBar() {
-	if a.statusBarItem == nil {
+	if a.statusLabel == nil {
 		return
 	}
 	if a.statusHint != "" {
-		a.statusBarItem.SetText(a.statusHint)
+		_ = a.statusLabel.SetText(a.statusHint)
 		return
 	}
 	var localCount, remoteCount int
@@ -576,11 +638,26 @@ func (a *application) updateStatusBar() {
 			remoteCount++
 		}
 	}
-	summary := fmt.Sprintf("Репозиториев: %d  ·  Локальный MCP: %d  ·  Сервер: %d", len(a.config.Projects), localCount, remoteCount)
+	serverDirectCount := a.serverDirectCount()
+	for _, ds := range a.config.DataSources {
+		if ds.EnableLocal {
+			localCount++
+		}
+		if ds.EnableRemote {
+			remoteCount++
+		}
+	}
+	remoteCount += serverDirectCount
+	totalDBs := len(a.config.DataSources) + serverDirectCount
+	summary := fmt.Sprintf("Репозиториев: %d", len(a.config.Projects))
+	if totalDBs > 0 {
+		summary += fmt.Sprintf("  ·  Баз 1С: %d", totalDBs)
+	}
+	summary += fmt.Sprintf("  ·  Локальный MCP: %d  ·  Сервер: %d", localCount, remoteCount)
 	if a.config.Paused {
 		summary += "  ·  На паузе"
 	}
-	a.statusBarItem.SetText(summary)
+	_ = a.statusLabel.SetText(summary)
 }
 
 func (a *application) updateLocalHeader() {
@@ -715,6 +792,13 @@ func (a *application) updateSession(message string) {
 	}
 	_ = a.sign.SetText(button)
 	_ = a.session.SetText(message)
+	if a.dataLayer != nil {
+		if a.remoteAvailable() {
+			a.refreshServerDirectSources()
+		} else {
+			a.clearServerDirectSources()
+		}
+	}
 	a.session.SetToolTipText(message)
 	a.updateConnectionControls()
 }
@@ -926,19 +1010,27 @@ func (a *application) stopProject(name string) <-chan struct{} {
 	return a.workersDone
 }
 
-func (a *application) selected() (int, *task) {
+func (a *application) selectedRow() (rowKey, bool) {
 	if a.table == nil {
-		return -1, nil
+		return rowKey{}, false
 	}
 	row := a.table.CurrentIndex()
 	if row < 0 || row >= len(a.model.rows) {
+		return rowKey{}, false
+	}
+	key := a.model.rows[row].Key
+	if key.Kind == rowNone {
+		return rowKey{}, false
+	}
+	return key, true
+}
+
+func (a *application) selected() (int, *task) {
+	key, ok := a.selectedRow()
+	if !ok || key.Kind != rowProject || key.ID == "" {
 		return -1, nil
 	}
-	name := a.model.rows[row].ProjectName
-	if name == "" {
-		return -1, nil
-	}
-	index := a.projectIndex(name)
+	index := a.projectIndex(key.ID)
 	if index < 0 || index >= len(a.config.Projects) {
 		return -1, nil
 	}
@@ -965,25 +1057,31 @@ func (a *application) refreshList() {
 	if a.table == nil {
 		return
 	}
-	selectedRow := a.table.CurrentIndex()
-	selectedName := ""
-	if selectedRow >= 0 && selectedRow < len(a.model.rows) {
-		selectedName = a.model.rows[selectedRow].ProjectName
+	selectedIdx := a.table.CurrentIndex()
+	var selectedKey rowKey
+	if selectedIdx >= 0 && selectedIdx < len(a.model.rows) {
+		selectedKey = a.model.rows[selectedIdx].Key
 	}
 
-	rows := make([]repoRow, 0, len(a.config.Projects)+1)
+	rows := make([]repoRow, 0, len(a.config.Projects)+len(a.config.DataSources)+1)
 	for _, project := range a.config.Projects {
 		rows = append(rows, a.buildRepoRow(project))
 	}
 	if a.conversion != nil && a.conversion.kind != "pack" && a.conversion.kind != "update" && a.conversion.kind != "patch" {
 		rows = append(rows, a.buildConversionRow())
 	}
+	for _, ds := range a.config.DataSources {
+		rows = append(rows, a.buildDataSourceRow(ds))
+	}
+	for _, src := range a.snapshotServerDirectSources() {
+		rows = append(rows, a.buildServerDirectRow(src))
+	}
 
 	if a.model.setRows(rows) && len(rows) > 0 {
-		target := selectedRow
-		if selectedName != "" {
+		target := selectedIdx
+		if selectedKey.Kind != rowNone {
 			for i, r := range rows {
-				if r.ProjectName == selectedName {
+				if r.Key == selectedKey {
 					target = i
 					break
 				}
@@ -1008,10 +1106,39 @@ func (a *application) loadProgress() {
 }
 
 func (a *application) showSelection() {
+	a.addButton.SetEnabled(a.available())
+	if _, ds, ok := a.selectedDataSource(); ok {
+		a.actionsButton.SetEnabled(a.conversion == nil)
+		dir := a.dataSourceLocalFolder(ds)
+		a.openFolderButton.SetVisible(dir != "")
+		a.openFolderButton.SetEnabled(dir != "")
+		a.check.SetEnabled(a.conversion == nil && !ds.Maintenance)
+		a.check.SetToolTipText("Проверить подключение к выбранной базе 1С (ping).")
+		loc, tip := a.dataSourceLocationText(ds)
+		_ = a.repoLocation.SetText(loc)
+		a.repoLocation.SetToolTipText(tip)
+		_ = a.repoLocation.Invalidate()
+		a.updatePatchButton()
+		return
+	}
+	if src, ok := a.selectedServerDirect(); ok {
+		a.actionsButton.SetEnabled(a.conversion == nil)
+		a.openFolderButton.SetVisible(false)
+		a.openFolderButton.SetEnabled(false)
+		a.check.SetEnabled(a.conversion == nil && !src.Paused && !src.ReadOnly && a.remoteAvailable())
+		a.check.SetToolTipText("Проверить подключение к выбранной базе 1С с сервера BSL Hub.")
+		loc, tip := a.serverDirectLocationText(src)
+		_ = a.repoLocation.SetText(loc)
+		a.repoLocation.SetToolTipText(tip)
+		_ = a.repoLocation.Invalidate()
+		a.updatePatchButton()
+		return
+	}
+
+	a.openFolderButton.SetVisible(true)
 	index, job := a.selected()
 	a.actionsButton.SetEnabled(index >= 0 && a.conversion == nil)
 	a.openFolderButton.SetEnabled(index >= 0)
-	a.addButton.SetEnabled(a.available() && len(a.config.Projects) < 32)
 	canCheck := job != nil && a.conversion == nil
 	if index >= 0 && a.config.Projects[index].EnableLocal && !a.config.Paused && a.conversion == nil {
 		canCheck = true
@@ -1027,8 +1154,8 @@ func (a *application) showSelection() {
 		a.check.SetToolTipText(fmt.Sprintf("В папке отсутствуют файлы (%d). Проверить изменения и решить, удалять ли их с BSL Hub.", job.progress.DeleteCount))
 	}
 	if index < 0 {
-		msg := "Выберите репозиторий в списке"
-		if len(a.config.Projects) == 0 {
+		msg := "Выберите репозиторий или базу 1С в списке"
+		if len(a.config.Projects) == 0 && len(a.config.DataSources) == 0 {
 			msg = "Нажмите «Добавить ▾» или перетащите папку, CF/CFE либо справку 1С в окно"
 		}
 		_ = a.repoLocation.SetText(msg)
@@ -1046,6 +1173,16 @@ func (a *application) showSelection() {
 }
 
 func (a *application) requestCheck() {
+	if _, ds, ok := a.selectedDataSource(); ok {
+		a.pingDataSourceByID(ds.ID)
+		return
+	}
+	if src, ok := a.selectedServerDirect(); ok {
+		if !src.ReadOnly {
+			a.pingServerDirectByID(src.ID)
+		}
+		return
+	}
 	index, job := a.selected()
 	if index < 0 {
 		return

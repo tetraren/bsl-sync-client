@@ -42,14 +42,16 @@ type localClient struct {
 	runtime       syncclient.RuntimeConfig
 	activeRuntime *syncclient.LocalRuntime
 	paused        bool
+	hasLocalData  bool
 	projects      map[string]syncclient.Project
 	removals      []string
 	checks        map[string]bool
 	wake          chan struct{}
 
-	status  func(localRuntimeInfo)
-	report  func(syncclient.Project, syncclient.ProjectStatus)
-	removed func(string)
+	status        func(localRuntimeInfo)
+	report        func(syncclient.Project, syncclient.ProjectStatus)
+	removed       func(string)
+	onRuntimeOpen func()
 }
 
 type localWorker struct {
@@ -85,9 +87,17 @@ func (c *localClient) update(config syncclient.Config) {
 			projects[project.LocalProjectID] = project
 		}
 	}
+	hasLocalData := false
+	for _, ds := range config.DataSources {
+		if ds.EnableLocal {
+			hasLocalData = true
+			break
+		}
+	}
 	c.mu.Lock()
 	c.runtime = runtimeConfigFrom(c.exeDir, c.baseDir, config)
 	c.paused = config.Paused || config.Import != nil
+	c.hasLocalData = hasLocalData
 	c.projects = projects
 	c.removals = slices.Clone(config.LocalRemovals)
 	c.mu.Unlock()
@@ -124,7 +134,22 @@ func (c *localClient) signal() {
 func (c *localClient) setActiveRuntime(rt *syncclient.LocalRuntime) {
 	c.mu.Lock()
 	c.activeRuntime = rt
+	cb := c.onRuntimeOpen
 	c.mu.Unlock()
+	if rt != nil && cb != nil {
+		cb()
+	}
+}
+
+func (c *localClient) dataRelayEndpoint() (wsURL, token string, ok bool) {
+	c.mu.Lock()
+	rt := c.activeRuntime
+	c.mu.Unlock()
+	if rt == nil {
+		return "", "", false
+	}
+	wsURL, token = rt.DataRelayEndpoint()
+	return wsURL, token, wsURL != "" && token != ""
 }
 
 func (c *localClient) stopRuntime() {
@@ -137,12 +162,12 @@ func (c *localClient) stopRuntime() {
 	}
 }
 
-func (c *localClient) requests() (syncclient.RuntimeConfig, bool, map[string]syncclient.Project, []string, map[string]bool) {
+func (c *localClient) requests() (syncclient.RuntimeConfig, bool, bool, map[string]syncclient.Project, []string, map[string]bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	checks := maps.Clone(c.checks)
 	clear(c.checks)
-	return c.runtime, c.paused, c.projects, c.removals, checks
+	return c.runtime, c.paused, c.hasLocalData, c.projects, c.removals, checks
 }
 
 func sameLocalBinding(p, q syncclient.Project) bool {
@@ -201,7 +226,7 @@ func (c *localClient) run(ctx context.Context) {
 		}
 	}
 	for ctx.Err() == nil {
-		desiredCfg, paused, projects, removals, checks := c.requests()
+		desiredCfg, paused, hasLocalData, projects, removals, checks := c.requests()
 		if runtime != nil && !sameRuntimeConfig(activeCfg, desiredCfg) {
 			publishStatus(localRuntimeInfo{message: "Перезапуск с новыми параметрами…"})
 			stop()
@@ -222,7 +247,7 @@ func (c *localClient) run(ctx context.Context) {
 				c.removed(id)
 			}
 		}
-		needed := len(projects) > 0 || len(removals) > len(removed)
+		needed := len(projects) > 0 || len(removals) > len(removed) || hasLocalData
 		switch {
 		case !needed:
 			if runtime != nil {

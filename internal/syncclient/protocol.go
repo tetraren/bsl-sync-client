@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"bsl-sync-client/internal/data1c"
 )
 
 const (
@@ -42,8 +44,9 @@ type Config struct {
 	// The public OAuth parameters are cached to restore a session across restarts.
 	Issuer             string          `json:"issuer,omitempty"`
 	ClientID           string          `json:"clientId,omitempty"`
-	Projects           []Project       `json:"projects"`
-	LocalRemovals      []string        `json:"localRemovals,omitempty"`
+	Projects           []Project                 `json:"projects"`
+	DataSources        []data1c.DataSourceConfig `json:"dataSources,omitempty"`
+	LocalRemovals      []string                  `json:"localRemovals,omitempty"`
 	CheckSeconds       int             `json:"checkSeconds,omitempty"`
 	LocalPort          int             `json:"localPort,omitempty"`
 	LocalJavaHeap      string          `json:"localJavaHeap,omitempty"`
@@ -51,6 +54,7 @@ type Config struct {
 	EDTCLI             string          `json:"edtCli,omitempty"`
 	EDTTempDir         string          `json:"edtTempDir,omitempty"`
 	DisableUnpackCache bool            `json:"disableUnpackCache,omitempty"`
+	DisableUpdateCheck bool            `json:"disableUpdateCheck,omitempty"`
 	VerifyOnStartup    bool            `json:"verifyOnStartup,omitempty"`
 	Import             *ImportLocation `json:"import,omitempty"`
 	Paused             bool            `json:"paused,omitempty"`
@@ -82,6 +86,10 @@ func (c Config) LocalHubAddress() string {
 
 func (c Config) LocalMCPURL() string {
 	return "http://" + c.LocalHubAddress() + "/mcp"
+}
+
+func (c Config) CheckUpdatesOnStartup() bool {
+	return !c.DisableUpdateCheck
 }
 
 func ValidateLocalPort(port int) error {
