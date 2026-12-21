@@ -45,11 +45,7 @@ func (a *application) runPatchSelectionDialog(project syncclient.Project, info p
 		return nil, false
 	}
 
-	platforms := []string{patchdiff.Platform8327, patchdiff.Platform851}
-	defaultPlatformIdx := 0
-	if info.Platform == patchdiff.Platform851 {
-		defaultPlatformIdx = 1
-	}
+	platforms := []string{"Автоматически", patchdiff.Platform8327, patchdiff.Platform851}
 
 	var dlg *walk.Dialog
 	var treeHost *walk.Composite
@@ -156,7 +152,7 @@ func (a *application) runPatchSelectionDialog(project syncclient.Project, info p
 				d.ComboBox{
 					AssignTo:     &platformCombo,
 					Model:        platforms,
-					CurrentIndex: defaultPlatformIdx,
+					CurrentIndex: 0,
 					MinSize:      d.Size{Width: 96},
 					MaxSize:      d.Size{Width: 110},
 				},
@@ -239,8 +235,8 @@ func (a *application) runPatchSelectionDialog(project syncclient.Project, info p
 				if !strings.EqualFold(filepath.Ext(outPath), info.Ext) {
 					outPath += info.Ext
 				}
-				plat := platforms[0]
-				if idx := platformCombo.CurrentIndex(); idx >= 0 && idx < len(platforms) {
+				plat := ""
+				if idx := platformCombo.CurrentIndex(); idx > 0 && idx < len(platforms) {
 					plat = platforms[idx]
 				}
 				result = &patchDialogResult{

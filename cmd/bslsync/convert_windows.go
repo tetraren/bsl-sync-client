@@ -1132,8 +1132,9 @@ func (op *conversion) run(ctx context.Context, exe, db string, stage func(string
 	var parseErr error
 	for scanner.Scan() {
 		var event struct {
-			Event string `json:"event"`
-			Stage string `json:"stage"`
+			Event    string `json:"event"`
+			Stage    string `json:"stage"`
+			Platform string `json:"platform"`
 			unpackStats
 		}
 		if err = json.Unmarshal(scanner.Bytes(), &event); err != nil {
@@ -1145,6 +1146,9 @@ func (op *conversion) run(ctx context.Context, exe, db string, stage func(string
 			stage(event.Stage)
 		case "result":
 			completed = true
+			if op.kind == "patch" && event.Platform != "" {
+				op.platform = event.Platform
+			}
 			if op.kind == "unpack" || op.kind == "update" || (op.kind == "export-xml" && (event.SkippedErrors > 0 || len(event.ErrorDetails) > 0)) {
 				stats := event.unpackStats
 				op.stats = &stats

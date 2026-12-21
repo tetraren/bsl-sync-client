@@ -22,9 +22,8 @@ const (
 
 // ConfigInfo describes the metadata container read from Configuration.xml.
 type ConfigInfo struct {
-	UUID     string
-	Ext      string // ".cf" or ".cfe"
-	Platform string // "8.3.27" or "8.5.1"
+	UUID string
+	Ext  string // ".cf" or ".cfe"
 }
 
 // DiffResult summarizes the current patchable changes for one MD repository.
@@ -37,7 +36,7 @@ type DiffResult struct {
 }
 
 // ReadConfigInfo inspects Configuration.xml in folder to extract UUID, container
-// extension (.cf / .cfe), and default platform version (8.3.27 / 8.5.1).
+// extension (.cf / .cfe). Only the engine chooses the compilation platform.
 func ReadConfigInfo(folder string) (ConfigInfo, error) {
 	f, err := os.Open(filepath.Join(folder, "Configuration.xml"))
 	if err != nil {
@@ -46,8 +45,7 @@ func ReadConfigInfo(folder string) (ConfigInfo, error) {
 	defer f.Close()
 
 	var md struct {
-		Version string `xml:"version,attr"`
-		Config  struct {
+		Config struct {
 			UUID    string  `xml:"uuid,attr"`
 			Purpose *string `xml:"Properties>ConfigurationExtensionPurpose"`
 		} `xml:"Configuration"`
@@ -62,14 +60,9 @@ func ReadConfigInfo(folder string) (ConfigInfo, error) {
 	if md.Config.Purpose != nil {
 		ext = ".cfe"
 	}
-	platform := Platform8327
-	if strings.TrimSpace(md.Version) == "2.21" {
-		platform = Platform851
-	}
 	return ConfigInfo{
-		UUID:     md.Config.UUID,
-		Ext:      ext,
-		Platform: platform,
+		UUID: md.Config.UUID,
+		Ext:  ext,
 	}, nil
 }
 

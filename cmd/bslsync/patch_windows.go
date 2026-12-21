@@ -29,7 +29,6 @@ type repoPatchState struct {
 	isMD         bool
 	ext          string // ".cf" or ".cfe"
 	configUUID   string
-	platform     string
 	hasBaseline  bool
 	objectCount  int
 	fileCount    int
@@ -138,7 +137,6 @@ func (a *application) computeRepoPatchState(ctx context.Context, project synccli
 		isMD:       true,
 		ext:        info.Ext,
 		configUUID: info.UUID,
-		platform:   info.Platform,
 	}
 	if project.DiffID == "" || a.diff == nil {
 		return st, nil
