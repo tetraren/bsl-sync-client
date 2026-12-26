@@ -53,10 +53,14 @@ type Config struct {
 	LocalJavaCPUs      int             `json:"localJavaCpus,omitempty"`
 	EDTCLI             string          `json:"edtCli,omitempty"`
 	EDTTempDir         string          `json:"edtTempDir,omitempty"`
-	DisableUnpackCache bool            `json:"disableUnpackCache,omitempty"`
-	DisableUpdateCheck bool            `json:"disableUpdateCheck,omitempty"`
-	VerifyOnStartup    bool            `json:"verifyOnStartup,omitempty"`
-	Import             *ImportLocation `json:"import,omitempty"`
+	DisableUnpackCache  bool            `json:"disableUnpackCache,omitempty"`
+	DisableUpdateCheck  bool            `json:"disableUpdateCheck,omitempty"`
+	VerifyOnStartup     bool            `json:"verifyOnStartup,omitempty"`
+	DataPrivacyPolicy   string          `json:"dataPrivacyPolicy,omitempty"`   // "" | "default_on" | "enforced" | "default_off"
+	DataPrivacySaltFile string          `json:"dataPrivacySaltFile,omitempty"` // optional custom salt file path
+	CodeRedactMode      string          `json:"codeRedactMode,omitempty"`      // "" | "on" | "enforced" | "off"
+	CodeRedactRulesFile string          `json:"codeRedactRulesFile,omitempty"` // optional custom rules JSON path
+	Import              *ImportLocation `json:"import,omitempty"`
 	Paused             bool            `json:"paused,omitempty"`
 }
 

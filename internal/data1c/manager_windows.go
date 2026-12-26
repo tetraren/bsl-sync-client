@@ -34,11 +34,13 @@ type managedSource struct {
 	lastUsed        time.Time
 	lastError       string
 	infobaseID      string
-	platformVersion string
-	configName      string
-	configVersion   string
-	verified        bool
-	lastCheckedAt   time.Time
+	platformVersion  string
+	configName       string
+	configVersion    string
+	extensionVersion string
+	protocolVersion  int
+	verified         bool
+	lastCheckedAt    time.Time
 }
 
 type PublicationManager struct {
@@ -284,6 +286,10 @@ func (ms *managedSource) snapshotLocked() SourceInfo {
 		PlatformVersion:   ms.platformVersion,
 		ConfigName:        ms.configName,
 		ConfigVersion:     ms.configVersion,
+		ExtensionVersion:  ms.extensionVersion,
+		ProtocolVersion:   ms.protocolVersion,
+		PrivacyMode:       ms.cfg.PrivacyMode,
+		MaskColumns:       slices.Clone(ms.cfg.MaskColumns),
 		RetryAfterSeconds: retryAfter,
 		LastError:         ms.lastError,
 		Verified:          ms.verified,
@@ -681,10 +687,15 @@ func (pm *PublicationManager) doHTTP(ctx context.Context, ms *managedSource, cfg
 		} else if maxBytes > HardMaxBytes {
 			maxBytes = HardMaxBytes
 		}
+		protoVer := q.ProtocolVersion
+		if protoVer <= 0 {
+			protoVer = RequiredProtocolV2
+		}
 		payload := map[string]any{
-			"text":      q.Text,
-			"max_rows":  maxRows,
-			"max_bytes": maxBytes,
+			"text":             q.Text,
+			"max_rows":         maxRows,
+			"max_bytes":        maxBytes,
+			"protocol_version": protoVer,
 		}
 		if len(q.Params) > 0 {
 			payload["params"] = q.Params
@@ -733,12 +744,14 @@ func (pm *PublicationManager) doHTTP(ctx context.Context, ms *managedSource, cfg
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "application/json") && json.Valid(raw) {
 		var env struct {
-			OK              *bool  `json:"ok"`
-			Error           string `json:"error"`
-			InfobaseID      string `json:"infobase_id"`
-			PlatformVersion string `json:"platform_version"`
-			ConfigName      string `json:"config_name"`
-			ConfigVersion   string `json:"config_version"`
+			OK               *bool  `json:"ok"`
+			Error            string `json:"error"`
+			InfobaseID       string `json:"infobase_id"`
+			PlatformVersion  string `json:"platform_version"`
+			ConfigName       string `json:"config_name"`
+			ConfigVersion    string `json:"config_version"`
+			ExtensionVersion string `json:"extension_version"`
+			ProtocolVersion  int    `json:"protocol_version"`
 		}
 		if json.Unmarshal(raw, &env) == nil && env.OK != nil {
 			if operation == "ping" && *env.OK {
@@ -756,6 +769,20 @@ func (pm *PublicationManager) doHTTP(ctx context.Context, ms *managedSource, cfg
 				ms.platformVersion = env.PlatformVersion
 				ms.configName = env.ConfigName
 				ms.configVersion = env.ConfigVersion
+				ms.extensionVersion = env.ExtensionVersion
+				ms.protocolVersion = env.ProtocolVersion
+				ms.mu.Unlock()
+			} else if operation == "query" && *env.OK {
+				ms.mu.Lock()
+				if ms.infobaseID == "" && env.InfobaseID != "" {
+					ms.infobaseID = env.InfobaseID
+				}
+				if env.ExtensionVersion != "" {
+					ms.extensionVersion = env.ExtensionVersion
+				}
+				if env.ProtocolVersion > 0 {
+					ms.protocolVersion = env.ProtocolVersion
+				}
 				ms.mu.Unlock()
 			}
 			errCode := ""

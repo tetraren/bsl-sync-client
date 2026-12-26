@@ -44,11 +44,13 @@ type dataAppLayer struct {
 	remoteRelayConnected bool
 	checking             map[string]bool
 	configGen            map[string]int
-	serverDirect         []data1c.ServerDirectSource
-	serverDirectEnabled  bool
-	serverDirectErr      string
-	serverDirectChecking map[string]bool
-	serverDirectFetching bool
+	serverDirect          []data1c.ServerDirectSource
+	serverDirectEnabled   bool
+	serverDirectErr       string
+	serverDirectChecking  map[string]bool
+	serverDirectFetching  bool
+	serverPrivacyPolicy   string
+	serverPrivacyEnforced bool
 }
 
 func (a *application) startDataLayer() {
@@ -196,6 +198,8 @@ func (a *application) clearServerDirectSources() {
 	a.dataLayer.serverDirect = nil
 	a.dataLayer.serverDirectEnabled = false
 	a.dataLayer.serverDirectErr = ""
+	a.dataLayer.serverPrivacyPolicy = ""
+	a.dataLayer.serverPrivacyEnforced = false
 	a.dataLayer.mu.Unlock()
 	if had {
 		a.runOnUI(a.refreshList)
@@ -233,13 +237,15 @@ func (a *application) refreshServerDirectSources() {
 			a.runOnUI(a.refreshList)
 			return
 		}
-		enabled, list, err := a.dataLayer.serverDirectCli.List(ctx, hubURL, tok)
+		enabled, list, privPolicy, privEnforced, err := a.dataLayer.serverDirectCli.ListWithPolicy(ctx, hubURL, tok)
 		a.dataLayer.mu.Lock()
 		if err != nil {
 			a.dataLayer.serverDirectErr = err.Error()
 		} else {
 			a.dataLayer.serverDirectEnabled = enabled
 			a.dataLayer.serverDirect = list
+			a.dataLayer.serverPrivacyPolicy = privPolicy
+			a.dataLayer.serverPrivacyEnforced = privEnforced
 			a.dataLayer.serverDirectErr = ""
 		}
 		a.dataLayer.mu.Unlock()
@@ -328,6 +334,8 @@ func (a *application) buildServerDirectRow(src data1c.ServerDirectSource) repoRo
 		}
 	case src.LastError != "":
 		status = "Ошибка: " + compactText(src.LastError, 48)
+	case src.PlatformVersion != "" && src.ProtocolVersion > 0 && src.ProtocolVersion < data1c.RequiredProtocolV2 && src.PrivacyMode != data1c.PrivacyModeOff:
+		status = "Обновите расширение BSLDataMCP"
 	case src.PlatformVersion != "":
 		status = "Подключена"
 	default:
@@ -420,6 +428,8 @@ func (a *application) editServerDirectByID(id string) {
 		TimeoutSeconds: src.TimeoutSeconds,
 		Maintenance:    src.Paused,
 		EnableRemote:   true,
+		PrivacyMode:    src.PrivacyMode,
+		MaskColumns:    src.MaskColumns,
 	}
 	updated, pwd, _, _, accepted := a.editDataSourceDialog(a.window, initial, false, true, src.HasPassword)
 	if !accepted {
@@ -441,6 +451,8 @@ func (a *application) editServerDirectByID(id string) {
 		Repositories:   updated.Repositories,
 		TimeoutSeconds: updated.TimeoutSeconds,
 		Paused:         src.Paused,
+		PrivacyMode:    updated.PrivacyMode,
+		MaskColumns:    updated.MaskColumns,
 	}
 	if _, err := a.dataLayer.serverDirectCli.Put(ctx, a.config.Hub, tok, id, req); err != nil {
 		walk.MsgBox(a.window, title, "Не удалось обновить базу на сервере BSL Hub: "+err.Error(), walk.MsgBoxIconError)
@@ -474,6 +486,8 @@ func (a *application) toggleServerDirectPause(id string) {
 		Repositories:   src.Repositories,
 		TimeoutSeconds: src.TimeoutSeconds,
 		Paused:         nextPaused,
+		PrivacyMode:    src.PrivacyMode,
+		MaskColumns:    src.MaskColumns,
 	}
 	if _, err := a.dataLayer.serverDirectCli.Put(ctx, a.config.Hub, tok, id, req); err != nil {
 		walk.MsgBox(a.window, title, "Не удалось изменить режим обслуживания на сервере: "+err.Error(), walk.MsgBoxIconError)
@@ -511,6 +525,8 @@ func (a *application) resetServerDirectByID(id string) {
 		TimeoutSeconds: src.TimeoutSeconds,
 		Paused:         src.Paused,
 		Reset:          true,
+		PrivacyMode:    src.PrivacyMode,
+		MaskColumns:    src.MaskColumns,
 	}
 	if _, err := a.dataLayer.serverDirectCli.Put(ctx, a.config.Hub, tok, id, req); err != nil {
 		walk.MsgBox(a.window, title, "Не удалось сбросить статус базы на сервере: "+err.Error(), walk.MsgBoxIconError)
@@ -790,6 +806,9 @@ func (a *application) computeDataSourceStatus(ds data1c.DataSourceConfig, info d
 		if info.LastError != "" && !info.Verified {
 			return "Ошибка: " + compactText(info.LastError, 48)
 		}
+		if info.Verified && info.ProtocolVersion < data1c.RequiredProtocolV2 && ds.EffectivePrivacyMode() == data1c.PrivacyModeMasked {
+			return "Обновите расширение BSLDataMCP"
+		}
 	}
 
 	// Check relay connectivity for enabled MCP channels.
@@ -945,6 +964,8 @@ func (a *application) addDataSource() {
 			Password:       pwd,
 			Repositories:   created.Repositories,
 			TimeoutSeconds: created.TimeoutSeconds,
+			PrivacyMode:    created.PrivacyMode,
+			MaskColumns:    created.MaskColumns,
 		}
 		saved, err := a.dataLayer.serverDirectCli.Put(ctx, a.config.Hub, tok, created.ID, req)
 		if err != nil {
@@ -1072,8 +1093,17 @@ func (a *application) pingDataSourceByID(id string) {
 			if res.OK {
 				var info map[string]any
 				_ = json.Unmarshal(res.Payload, &info)
-				a.recordEvent(time.Now(), fmt.Sprintf("База [%s]: подключена (1С %v, конф. %v, safe_mode=%v)",
-					sourceName, info["platform_version"], info["config_name"], info["safe_mode"]))
+				protoVer := 0
+				if pv, ok := info["protocol_version"].(float64); ok {
+					protoVer = int(pv)
+				}
+				if protoVer < data1c.RequiredProtocolV2 && ds.EffectivePrivacyMode() == data1c.PrivacyModeMasked {
+					a.recordEvent(time.Now(), fmt.Sprintf("База [%s]: подключена, но требуется обновить расширение BSLDataMCP до версии 0.2.0+ (текущая: %v)",
+						sourceName, info["extension_version"]))
+				} else {
+					a.recordEvent(time.Now(), fmt.Sprintf("База [%s]: подключена (1С %v, конф. %v, safe_mode=%v)",
+						sourceName, info["platform_version"], info["config_name"], info["safe_mode"]))
+				}
 			} else {
 				a.recordEvent(time.Now(), fmt.Sprintf("База [%s]: ошибка проверки (%s): %s", sourceName, res.ErrorCode, compactText(res.Error, 160)))
 			}
@@ -1194,9 +1224,21 @@ func formatProbeResult(res data1c.CallResult) (short string, full string) {
 		if safeMode != nil {
 			parts = append(parts, fmt.Sprintf("safe_mode=%v", safeMode))
 		}
+		protoVer := 0
+		if pv, ok := info["protocol_version"].(float64); ok {
+			protoVer = int(pv)
+		}
+		extVer := fmt.Sprint(info["extension_version"])
 		msg := "Подключено"
 		if len(parts) > 0 {
 			msg = "Подключено · " + strings.Join(parts, " · ")
+		}
+		if protoVer < data1c.RequiredProtocolV2 {
+			if extVer == "" || extVer == "<nil>" {
+				extVer = "0.1.0"
+			}
+			warn := fmt.Sprintf("Обновите расширение BSLDataMCP в базе до 0.2.0+ (текущая: %s)", extVer)
+			return "Внимание: " + warn, msg + " — " + warn
 		}
 		return "OK: " + msg, msg
 	}
@@ -1288,11 +1330,25 @@ func (a *application) editDataSourceDialog(owner walk.Form, initial data1c.DataS
 
 	var dlg *walk.Dialog
 	var ibaseCombo, modeCombo, reuseCombo, platCombo *walk.ComboBox
-	var nameEdit, idEdit, connEdit, platEdit, userEdit, pwdEdit, t1Edit *walk.LineEdit
+	var nameEdit, idEdit, connEdit, platEdit, userEdit, pwdEdit, t1Edit, maskColsEdit *walk.LineEdit
 	var connLbl, platLbl, platDirLbl, reuseLbl, t1Lbl, platWarnLbl, routeHintLbl, testStatusLbl *walk.Label
+	var privacyChk *walk.CheckBox
 	var routeBox *walk.Composite
 	var directRadio, relayRadio *walk.RadioButton
 	var platBrowseBtn, testBtn, saveBtn, cancelBtn *walk.PushButton
+
+	localPrivacyEnforced := strings.EqualFold(strings.TrimSpace(a.config.DataPrivacyPolicy), "enforced") ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv("BSL_DATA_PRIVACY_POLICY")), "enforced")
+	serverPrivacyEnforced := false
+	if a.dataLayer != nil {
+		a.dataLayer.mu.Lock()
+		serverPrivacyEnforced = a.dataLayer.serverPrivacyEnforced
+		a.dataLayer.mu.Unlock()
+	}
+	privacyInitialChecked := initial.EffectivePrivacyMode() != data1c.PrivacyModeOff
+	if (isServerDirect && serverPrivacyEnforced) || (!isServerDirect && localPrivacyEnforced) {
+		privacyInitialChecked = true
+	}
 
 	modesChoice := a.currentModesChoice()
 	allowLocal := !isNew && initial.EnableLocal && !isServerDirect
@@ -1380,6 +1436,20 @@ func (a *application) editDataSourceDialog(owner walk.Form, initial data1c.DataS
 
 	updateRouteUI = func(autoSuggest bool) {
 		isServer := modeTiles.Selected() == "remote"
+		if privacyChk != nil {
+			enforced := (isServer && serverPrivacyEnforced) || (!isServer && localPrivacyEnforced)
+			privacyChk.SetEnabled(!enforced)
+			if enforced {
+				privacyChk.SetChecked(true)
+				if isServer {
+					_ = privacyChk.SetText("Обфусцировать строковые данные (принудительно политикой сервера)")
+				} else {
+					_ = privacyChk.SetText("Обфусцировать строковые данные (принудительно политикой запуска)")
+				}
+			} else {
+				_ = privacyChk.SetText("Обфусцировать строковые данные (рекомендуется)")
+			}
+		}
 		if routeBox != nil {
 			routeBox.SetVisible(isServer)
 		}
@@ -1649,6 +1719,19 @@ func (a *application) editDataSourceDialog(owner walk.Form, initial data1c.DataS
 			}
 		}
 
+		privacyMode := data1c.PrivacyModeMasked
+		if privacyChk != nil && !privacyChk.Checked() {
+			privacyMode = data1c.PrivacyModeOff
+		}
+		var maskCols []string
+		if maskColsEdit != nil {
+			for _, part := range strings.Split(maskColsEdit.Text(), ",") {
+				if s := strings.TrimSpace(part); s != "" {
+					maskCols = append(maskCols, s)
+				}
+			}
+		}
+
 		return data1c.DataSourceConfig{
 			ID:                 id,
 			Name:               name,
@@ -1666,6 +1749,8 @@ func (a *application) editDataSourceDialog(owner walk.Form, initial data1c.DataS
 			EnableLocal:        selectedTarget == "local",
 			EnableRemote:       selectedTarget == "remote",
 			ExpectedInfobaseID: initial.ExpectedInfobaseID,
+			PrivacyMode:        privacyMode,
+			MaskColumns:        maskCols,
 		}, nil
 	}
 
@@ -1933,6 +2018,12 @@ func (a *application) editDataSourceDialog(owner walk.Form, initial data1c.DataS
 		},
 		d.Label{Text: "Куда подключить", Font: d.Font{Family: "Segoe UI", PointSize: 9, Bold: true}},
 		modeTiles.widgetDecl(),
+		leftCheckBox(d.CheckBox{
+			AssignTo:    &privacyChk,
+			Text:        "Обфусцировать строковые данные (рекомендуется)",
+			Checked:     privacyInitialChecked,
+			ToolTipText: "Скрывать наименования, ПДн, комментарии и строки регистров сведений детерминированными токенами «str:...» на уровне BSL Hub (требует расширение BSLDataMCP 0.2.0+).",
+		}),
 	)
 
 	if isNew {
@@ -2069,6 +2160,19 @@ func (a *application) editDataSourceDialog(owner walk.Form, initial data1c.DataS
 							ReadOnly:      !isNew,
 							StretchFactor: 1,
 							CueBanner:     "Заполняется автоматически из названия",
+						},
+					},
+				},
+				d.Composite{
+					Layout: d.HBox{MarginsZero: true, Spacing: 8},
+					Children: []d.Widget{
+						d.Label{Text: "Доп. скрытые колонки:", MinSize: d.Size{Width: labelW}},
+						d.LineEdit{
+							AssignTo:      &maskColsEdit,
+							Text:          strings.Join(initial.MaskColumns, ", "),
+							StretchFactor: 1,
+							CueBanner:     "через запятую, например: Код, Артикул",
+							ToolTipText:   "Колонки, которые нужно принудительно обфусцировать даже если они относятся к стандартным Код/Номер/Артикул.",
 						},
 					},
 				},

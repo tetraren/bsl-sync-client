@@ -16,6 +16,10 @@ const (
 	ReuseAutoUse = "autouse"
 	ReuseDontUse = "dontuse"
 
+	PrivacyModeMasked  = "masked"
+	PrivacyModeOff     = "off"
+	RequiredProtocolV2 = 2
+
 	DefaultMaxRows      = 100
 	HardMaxRows         = 1000
 	DefaultMaxBytes     = 1 << 20
@@ -47,6 +51,15 @@ type DataSourceConfig struct {
 	EnableLocal        bool     `json:"enableLocal,omitempty"`
 	EnableRemote       bool     `json:"enableRemote,omitempty"`
 	ExpectedInfobaseID string   `json:"expectedInfobaseId,omitempty"`
+	PrivacyMode        string   `json:"privacyMode,omitempty"` // "" (inherit/masked) | "masked" | "off"
+	MaskColumns        []string `json:"maskColumns,omitempty"`
+}
+
+func (c DataSourceConfig) EffectivePrivacyMode() string {
+	if strings.EqualFold(strings.TrimSpace(c.PrivacyMode), PrivacyModeOff) {
+		return PrivacyModeOff
+	}
+	return PrivacyModeMasked
 }
 
 func (c DataSourceConfig) EffectiveReuseSessions() string {
@@ -89,6 +102,11 @@ type SourceInfo struct {
 	PlatformVersion   string   `json:"platform_version,omitempty"`
 	ConfigName        string   `json:"config_name,omitempty"`
 	ConfigVersion     string   `json:"config_version,omitempty"`
+	ExtensionVersion  string   `json:"extension_version,omitempty"`
+	ProtocolVersion   int      `json:"protocol_version,omitempty"`
+	PrivacyMode       string   `json:"privacy_mode,omitempty"`
+	PrivacyEnforced   bool     `json:"privacy_enforced,omitempty"`
+	MaskColumns       []string `json:"mask_columns,omitempty"`
 	RetryAfterSeconds int      `json:"retry_after_seconds,omitempty"`
 	LastError         string   `json:"last_error,omitempty"`
 	Verified          bool     `json:"verified,omitempty"`
@@ -96,12 +114,13 @@ type SourceInfo struct {
 }
 
 type QueryInput struct {
-	DataSourceID   string         `json:"data_source_id"`
-	Text           string         `json:"text"`
-	Params         map[string]any `json:"params,omitempty"`
-	MaxRows        int            `json:"max_rows,omitempty"`
-	MaxBytes       int            `json:"max_bytes,omitempty"`
-	TimeoutSeconds int            `json:"timeout_seconds,omitempty"`
+	DataSourceID    string         `json:"data_source_id"`
+	Text            string         `json:"text"`
+	Params          map[string]any `json:"params,omitempty"`
+	MaxRows         int            `json:"max_rows,omitempty"`
+	MaxBytes        int            `json:"max_bytes,omitempty"`
+	TimeoutSeconds  int            `json:"timeout_seconds,omitempty"`
+	ProtocolVersion int            `json:"protocol_version,omitempty"`
 }
 
 // RelayFrame matches BSLHub dataRelayFrame JSON schema.

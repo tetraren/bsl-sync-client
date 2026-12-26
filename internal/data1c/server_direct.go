@@ -30,11 +30,16 @@ type ServerDirectSource struct {
 	Paused            bool     `json:"paused,omitempty"`
 	Repositories      []string `json:"repositories,omitempty"`
 	TimeoutSeconds    int      `json:"timeout_seconds,omitempty"`
+	PrivacyMode       string   `json:"privacy_mode,omitempty"`
+	PrivacyEnforced   bool     `json:"privacy_enforced,omitempty"`
+	MaskColumns       []string `json:"mask_columns,omitempty"`
 	State             string   `json:"state"`
 	InfobaseID        string   `json:"infobase_id,omitempty"`
 	PlatformVersion   string   `json:"platform_version,omitempty"`
 	ConfigName        string   `json:"config_name,omitempty"`
 	ConfigVersion     string   `json:"config_version,omitempty"`
+	ExtensionVersion  string   `json:"extension_version,omitempty"`
+	ProtocolVersion   int      `json:"protocol_version,omitempty"`
 	RetryAfterSeconds int      `json:"retry_after_seconds,omitempty"`
 	LastError         string   `json:"last_error,omitempty"`
 }
@@ -49,6 +54,8 @@ type ServerDirectPutRequest struct {
 	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
 	Paused         bool     `json:"paused,omitempty"`
 	Reset          bool     `json:"reset,omitempty"`
+	PrivacyMode    string   `json:"privacy_mode,omitempty"`
+	MaskColumns    []string `json:"mask_columns,omitempty"`
 }
 
 type ServerDirectTestRequest struct {
@@ -76,29 +83,36 @@ func (c *ServerDirectClient) client() *http.Client {
 }
 
 func (c *ServerDirectClient) List(ctx context.Context, hubBaseURL, bearer string) (bool, []ServerDirectSource, error) {
+	enabled, sources, _, _, err := c.ListWithPolicy(ctx, hubBaseURL, bearer)
+	return enabled, sources, err
+}
+
+func (c *ServerDirectClient) ListWithPolicy(ctx context.Context, hubBaseURL, bearer string) (bool, []ServerDirectSource, string, bool, error) {
 	endpoint := strings.TrimRight(strings.TrimSpace(hubBaseURL), "/") + "/v1/data-sources"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return false, nil, err
+		return false, nil, "", false, err
 	}
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 	resp, err := c.client().Do(req)
 	if err != nil {
-		return false, nil, err
+		return false, nil, "", false, err
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if resp.StatusCode != http.StatusOK {
-		return false, nil, parseHubAPIError(resp.StatusCode, raw)
+		return false, nil, "", false, parseHubAPIError(resp.StatusCode, raw)
 	}
 	var doc struct {
-		DirectEnabled bool                 `json:"direct_enabled"`
-		Sources       []ServerDirectSource `json:"sources"`
+		DirectEnabled   bool                 `json:"direct_enabled"`
+		PrivacyPolicy   string               `json:"privacy_policy"`
+		PrivacyEnforced bool                 `json:"privacy_enforced"`
+		Sources         []ServerDirectSource `json:"sources"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return false, nil, err
+		return false, nil, "", false, err
 	}
 	var onlyDirect []ServerDirectSource
 	for _, s := range doc.Sources {
@@ -106,7 +120,7 @@ func (c *ServerDirectClient) List(ctx context.Context, hubBaseURL, bearer string
 			onlyDirect = append(onlyDirect, s)
 		}
 	}
-	return doc.DirectEnabled, onlyDirect, nil
+	return doc.DirectEnabled, onlyDirect, doc.PrivacyPolicy, doc.PrivacyEnforced, nil
 }
 
 func (c *ServerDirectClient) Put(ctx context.Context, hubBaseURL, bearer, id string, body ServerDirectPutRequest) (ServerDirectSource, error) {

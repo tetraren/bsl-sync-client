@@ -538,9 +538,16 @@ func (e *Engine) cycle(ctx context.Context, project Project, cache *scanState, w
 	}
 	progress = withStatus(remote)
 	totalFiles := 0
+	var changedPaths []string
 	for _, change := range updates {
 		if change.Action != "delete" {
 			totalFiles++
+			changedPaths = append(changedPaths, change.Path)
+		}
+	}
+	if len(changedPaths) > 0 {
+		for _, leak := range FindRedactionMarkerLeaks(root, changedPaths, 5) {
+			emit("[%s] ВНИМАНИЕ: обнаружен маркер обфускации %s в %s:%d — проверьте, что агент не записал заглушку пароля в исходный код", project.Name, RedactMarkerPrefix, leak.Path, leak.Line)
 		}
 	}
 	if totalFiles > 0 {

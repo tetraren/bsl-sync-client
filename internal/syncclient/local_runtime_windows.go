@@ -39,13 +39,17 @@ var (
 )
 
 type RuntimeConfig struct {
-	ExecutableDir   string
-	DataDir         string
-	HubAddress      string
-	JavaHeap        string
-	JavaCPUs        int
-	VerifyOnStartup bool
-	StartupTimeout  time.Duration
+	ExecutableDir       string
+	DataDir             string
+	HubAddress          string
+	JavaHeap            string
+	JavaCPUs            int
+	VerifyOnStartup     bool
+	DataPrivacyPolicy   string
+	DataPrivacySaltFile string
+	CodeRedactMode      string
+	CodeRedactRulesFile string
+	StartupTimeout      time.Duration
 }
 
 type LocalCapabilities struct {
@@ -417,9 +421,22 @@ func StartLocalRuntime(parent context.Context, cfg RuntimeConfig) (*LocalRuntime
 	}
 	server := exec.Command(hub)
 	server.Dir = data
-	server.Env = append(os.Environ(), "BSL_HUB_LOCAL=1", "HUB_ADDR="+hubAddr, "BSL_ENDPOINT="+r.base+"/mcp",
+	hubEnv := append(os.Environ(), "BSL_HUB_LOCAL=1", "HUB_ADDR="+hubAddr, "BSL_ENDPOINT="+r.base+"/mcp",
 		"BSL_HUB_CONTROL_TOKEN_FILE="+r.tokenFile, "BSL_LOCAL_DATA_DIR="+data, "BSL_HUB_CONTROL_URL="+r.base+"/_hub/v1",
 		"BSL_LOCAL_VERIFY_ON_START="+verifyOnStart)
+	if p := strings.TrimSpace(cfg.DataPrivacyPolicy); p != "" {
+		hubEnv = append(hubEnv, "BSL_DATA_PRIVACY_POLICY="+p)
+	}
+	if sf := strings.TrimSpace(cfg.DataPrivacySaltFile); sf != "" {
+		hubEnv = append(hubEnv, "BSL_DATA_PRIVACY_SALT_FILE="+sf)
+	}
+	if cm := strings.TrimSpace(cfg.CodeRedactMode); cm != "" {
+		hubEnv = append(hubEnv, "BSL_CODE_REDACT_MODE="+cm)
+	}
+	if cr := strings.TrimSpace(cfg.CodeRedactRulesFile); cr != "" {
+		hubEnv = append(hubEnv, "BSL_CODE_REDACT_RULES_FILE="+cr)
+	}
+	server.Env = hubEnv
 	hubLog := filepath.Join(logs, "hub.log")
 	if err := r.start(server, hubLog, nil); err != nil {
 		return nil, fmt.Errorf("запуск локального BSL Hub: %w", err)

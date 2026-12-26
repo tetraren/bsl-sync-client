@@ -63,12 +63,16 @@ type localWorker struct {
 
 func runtimeConfigFrom(exeDir, dataDir string, cfg syncclient.Config) syncclient.RuntimeConfig {
 	return syncclient.RuntimeConfig{
-		ExecutableDir:   exeDir,
-		DataDir:         filepath.Join(dataDir, "local-mcp"),
-		HubAddress:      cfg.LocalHubAddress(),
-		JavaHeap:        strings.TrimSpace(cfg.LocalJavaHeap),
-		JavaCPUs:        cfg.LocalJavaCPUs,
-		VerifyOnStartup: cfg.VerifyOnStartup,
+		ExecutableDir:       exeDir,
+		DataDir:             filepath.Join(dataDir, "local-mcp"),
+		HubAddress:          cfg.LocalHubAddress(),
+		JavaHeap:            strings.TrimSpace(cfg.LocalJavaHeap),
+		JavaCPUs:            cfg.LocalJavaCPUs,
+		VerifyOnStartup:     cfg.VerifyOnStartup,
+		DataPrivacyPolicy:   strings.TrimSpace(cfg.DataPrivacyPolicy),
+		DataPrivacySaltFile: strings.TrimSpace(cfg.DataPrivacySaltFile),
+		CodeRedactMode:      strings.TrimSpace(cfg.CodeRedactMode),
+		CodeRedactRulesFile: strings.TrimSpace(cfg.CodeRedactRulesFile),
 	}
 }
 
@@ -77,7 +81,11 @@ func sameRuntimeConfig(a, b syncclient.RuntimeConfig) bool {
 		a.DataDir == b.DataDir &&
 		a.HubAddress == b.HubAddress &&
 		a.JavaHeap == b.JavaHeap &&
-		a.JavaCPUs == b.JavaCPUs
+		a.JavaCPUs == b.JavaCPUs &&
+		a.DataPrivacyPolicy == b.DataPrivacyPolicy &&
+		a.DataPrivacySaltFile == b.DataPrivacySaltFile &&
+		a.CodeRedactMode == b.CodeRedactMode &&
+		a.CodeRedactRulesFile == b.CodeRedactRulesFile
 }
 
 func (c *localClient) update(config syncclient.Config) {

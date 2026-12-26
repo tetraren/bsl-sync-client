@@ -101,13 +101,17 @@ type application struct {
 func main() {
 	runtime.LockOSThread()
 	startInTray := flag.Bool("tray", false, "start with settings hidden")
+	dataPrivacy := flag.String("data-privacy", "", "override local BSL Hub data privacy policy: default_on, enforced, or default_off")
+	dataPrivacySaltFile := flag.String("data-privacy-salt-file", "", "override local BSL Hub data privacy salt file path")
+	codeRedact := flag.String("code-redact", "", "override local BSL Hub code secret redaction mode: on, enforced, or off")
+	codeRedactRulesFile := flag.String("code-redact-rules-file", "", "override local BSL Hub code redaction rules JSON path")
 	flag.Parse()
-	if err := run(*startInTray); err != nil {
+	if err := run(*startInTray, strings.TrimSpace(*dataPrivacy), strings.TrimSpace(*dataPrivacySaltFile), strings.TrimSpace(*codeRedact), strings.TrimSpace(*codeRedactRulesFile)); err != nil {
 		walk.MsgBox(nil, title, err.Error(), walk.MsgBoxIconError)
 	}
 }
 
-func run(startInTray bool) (runErr error) {
+func run(startInTray bool, cliDataPrivacy, cliDataPrivacySaltFile, cliCodeRedact, cliCodeRedactRulesFile string) (runErr error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -142,6 +146,18 @@ func run(startInTray bool) (runErr error) {
 	config, err := loadConfig(dir)
 	if err != nil {
 		return fmt.Errorf("не удалось прочитать настройки: %w", err)
+	}
+	if cliDataPrivacy != "" {
+		config.DataPrivacyPolicy = cliDataPrivacy
+	}
+	if cliDataPrivacySaltFile != "" {
+		config.DataPrivacySaltFile = cliDataPrivacySaltFile
+	}
+	if cliCodeRedact != "" {
+		config.CodeRedactMode = cliCodeRedact
+	}
+	if cliCodeRedactRulesFile != "" {
+		config.CodeRedactRulesFile = cliCodeRedactRulesFile
 	}
 	db, err := syncclient.OpenDatabase(filepath.Join(dir, "sync.db"))
 	if err != nil {
